@@ -20,6 +20,8 @@ public class Reservation {
     private String notes;
     private LocalDateTime checkinTime;
     private LocalDateTime createdAt;
+    private transient String customerName;   // display only — filled by the DAO via JOIN
+    private transient String tableNumber;    // display only — filled by the DAO via JOIN
 
     public Reservation() { this.status = ReservationStatus.PENDING; }
 
@@ -53,6 +55,12 @@ public class Reservation {
 
     public LocalDateTime getCreatedAt()                        { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt)          { this.createdAt = createdAt; }
+
+    public String getCustomerName()                            { return customerName; }
+    public void setCustomerName(String customerName)           { this.customerName = customerName; }
+
+    public String getTableNumber()                             { return tableNumber; }
+    public void setTableNumber(String tableNumber)             { this.tableNumber = tableNumber; }
 
     @Override
     public String toString() {

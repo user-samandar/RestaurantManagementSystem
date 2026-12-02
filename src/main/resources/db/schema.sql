@@ -1,7 +1,13 @@
 -- ============================================================
--- Restaurant Management System — Database Schema
+-- Restaurant Management System — Database Schema (v2)
 -- Target  : MySQL 8.x / MariaDB (XAMPP or standalone)
 -- Usage   : Run this entire script in phpMyAdmin or MySQL CLI
+--           on an empty server (to start over: DROP DATABASE restaurant_ms;).
+--           Optional next step: demo_data.sql adds a demo restaurant
+--           with one login per role.
+-- Passwords: stored as salted PBKDF2 hashes by the application.
+--           The two manager rows below are plain text on purpose; the
+--           app replaces each with a hash on that account's first login.
 -- ============================================================
 
 CREATE DATABASE IF NOT EXISTS restaurant_ms
@@ -26,8 +32,9 @@ CREATE TABLE users (
     phone       VARCHAR(30),
     role        ENUM('MANAGER','RECEPTIONIST','WAITER','CASHIER','CHEF') NOT NULL,
     branch_id   INT,                          -- NULL = system-wide manager
-    is_active   BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    is_active   BOOLEAN NOT NULL DEFAULT TRUE, -- FALSE = registration awaiting approval / deactivated
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_users_email (email)         -- several NULL emails are allowed
 ) ENGINE=InnoDB;
 
 
@@ -108,6 +115,7 @@ CREATE TABLE restaurant_table (
     location_identifier VARCHAR(60),
     status              ENUM('FREE','RESERVED','OCCUPIED','OTHER')
                             NOT NULL DEFAULT 'FREE',
+    UNIQUE KEY uq_table_number (branch_id, table_number),
     FOREIGN KEY (branch_id) REFERENCES branch(branch_id)
         ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -118,6 +126,7 @@ CREATE TABLE table_seat (
     seat_number INT NOT NULL,
     seat_type   ENUM('REGULAR','KID','ACCESSIBLE','OTHER')
                     NOT NULL DEFAULT 'REGULAR',
+    UNIQUE KEY uq_seat_number (table_id, seat_number),
     FOREIGN KEY (table_id) REFERENCES restaurant_table(table_id)
         ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -154,6 +163,7 @@ CREATE TABLE reservation (
     notes               TEXT,
     checkin_time        DATETIME,
     created_at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_reservation_time (time_of_reservation),
     FOREIGN KEY (table_id)            REFERENCES restaurant_table(table_id) ON DELETE CASCADE,
     FOREIGN KEY (customer_id)         REFERENCES customer(customer_id)      ON DELETE SET NULL,
     FOREIGN KEY (reserved_by_user_id) REFERENCES users(user_id)             ON DELETE SET NULL
@@ -171,6 +181,7 @@ CREATE TABLE `order` (
     status      ENUM('RECEIVED','PREPARING','COMPLETE','CANCELED')
                     NOT NULL DEFAULT 'RECEIVED',
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_order_status (status),
     FOREIGN KEY (table_id)  REFERENCES restaurant_table(table_id) ON DELETE CASCADE,
     FOREIGN KEY (waiter_id) REFERENCES users(user_id)              ON DELETE SET NULL
 ) ENGINE=InnoDB;
@@ -179,6 +190,7 @@ CREATE TABLE meal (
     meal_id   INT AUTO_INCREMENT PRIMARY KEY,
     order_id  INT NOT NULL,
     seat_id   INT NOT NULL,
+    UNIQUE KEY uq_meal_seat (order_id, seat_id),          -- one meal per seat per order
     FOREIGN KEY (order_id) REFERENCES `order`(order_id)   ON DELETE CASCADE,
     FOREIGN KEY (seat_id)  REFERENCES table_seat(seat_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -188,6 +200,7 @@ CREATE TABLE meal_item (
     meal_id       INT NOT NULL,
     menu_item_id  INT NOT NULL,
     quantity      INT NOT NULL DEFAULT 1,
+    unit_price    DECIMAL(12,2),              -- menu price when ordered (later price changes don't alter bills)
     FOREIGN KEY (meal_id)      REFERENCES meal(meal_id)      ON DELETE CASCADE,
     FOREIGN KEY (menu_item_id) REFERENCES menu_item(item_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
@@ -256,12 +269,19 @@ VALUES ('nursulton_tursunqulov', '87654321', 'MANAGER');
 -- ╔══════════════════════════════════════════════════════════════╗
 -- ║  MIGRATION — run if the DB already exists                   ║
 -- ╚══════════════════════════════════════════════════════════════╝
--- Step 1: promote existing ADMIN accounts to MANAGER
+-- From the ADMIN era:
 -- UPDATE users SET role = 'MANAGER' WHERE role = 'ADMIN';
---
--- Step 2: drop ADMIN from the role enum
 -- ALTER TABLE users
 --   MODIFY role ENUM('MANAGER','RECEPTIONIST','WAITER','CASHIER','CHEF') NOT NULL;
+--
+-- From schema v1 to v2 (keeps your data):
+-- ALTER TABLE users            ADD UNIQUE KEY uq_users_email (email);
+-- ALTER TABLE restaurant_table ADD UNIQUE KEY uq_table_number (branch_id, table_number);
+-- ALTER TABLE table_seat       ADD UNIQUE KEY uq_seat_number (table_id, seat_number);
+-- ALTER TABLE meal             ADD UNIQUE KEY uq_meal_seat (order_id, seat_id);
+-- ALTER TABLE meal_item        ADD COLUMN unit_price DECIMAL(12,2) AFTER quantity;
+-- ALTER TABLE reservation      ADD KEY idx_reservation_time (time_of_reservation);
+-- ALTER TABLE `order`          ADD KEY idx_order_status (status);
 
 
 SELECT '✓ Schema created. Two manager accounts inserted.' AS status;

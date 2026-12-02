@@ -12,6 +12,7 @@ import com.restaurant.model.RestaurantTable;
 import com.restaurant.model.User;
 import com.restaurant.model.enums.TableStatus;
 import com.restaurant.model.enums.UserRole;
+import com.restaurant.util.InputRules;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
@@ -21,7 +22,6 @@ import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.PasswordField;
-import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TableColumn;
@@ -37,27 +37,30 @@ import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
 
-import java.sql.SQLException;
 import java.util.List;
 
 /**
- * Admin Dashboard — allows the ADMIN role to:
+ * Quick Setup — a compact "first day" window for managers, opened from the
+ * Manager Dashboard's top bar. It was the Admin Dashboard before the ADMIN
+ * role was merged into MANAGER.
+ *
+ * <p>Four short forms, one per tab, for setting up a new branch quickly:</p>
  * <ul>
- *   <li>Create / view Restaurant Branches</li>
- *   <li>Create Waiter and Receptionist accounts for a branch</li>
- *   <li>Add Menu Items to a branch menu</li>
- *   <li>Add Tables to a branch</li>
+ *   <li>Create / view restaurant branches</li>
+ *   <li>Create staff accounts (waiter, receptionist, chef, cashier) for a branch</li>
+ *   <li>Add tables (seats are generated automatically)</li>
+ *   <li>Add menu items — the section is created on the fly if it is new</li>
  * </ul>
+ * <p>Every database call runs on a background thread (see {@link Ui#async}).</p>
  */
 public class AdminDashboard {
 
     private static final String DARK_BG   = "-fx-background-color: #1a1a2e;";
     private static final String CARD_BG   = "-fx-background-color: #16213e;";
-    private static final String ACCENT    = "-fx-background-color: #e94560;";
     private static final String TEXT_W    = "-fx-text-fill: white;";
-    private static final String TEXT_MUTED = "-fx-text-fill: #a8a8b3;";
 
     private final User admin;
+    private final Runnable onClose;
     private final BranchDAO branchDAO   = new BranchDAO();
     private final UserDAO   userDAO     = new UserDAO();
     private final TableDAO  tableDAO    = new TableDAO();
@@ -66,14 +69,22 @@ public class AdminDashboard {
     private final Stage stage = new Stage();
     private final ObservableList<Branch> branches = FXCollections.observableArrayList();
 
-    private AdminDashboard(User admin) { this.admin = admin; }
+    private AdminDashboard(User admin, Runnable onClose) {
+        this.admin = admin;
+        this.onClose = onClose;
+    }
 
-    public static void open(User admin) {
-        new AdminDashboard(admin).show();
+    /**
+     * Opens the Quick Setup window.
+     *
+     * @param onClose run when the window closes (the manager dashboard refreshes its lists)
+     */
+    public static void open(User admin, Runnable onClose) {
+        new AdminDashboard(admin, onClose).show();
     }
 
     private void show() {
-        stage.setTitle("Admin Dashboard — " + admin.getUsername());
+        stage.setTitle("Quick Setup — " + admin.getUsername());
         stage.setMinWidth(900);
         stage.setMinHeight(600);
 
@@ -94,6 +105,7 @@ public class AdminDashboard {
 
         Scene scene = new Scene(root, 980, 700);
         stage.setScene(scene);
+        stage.setOnHidden(e -> { if (onClose != null) onClose.run(); });
         stage.show();
         loadBranches();
     }
@@ -102,22 +114,17 @@ public class AdminDashboard {
         HBox bar = new HBox(12);
         bar.setPadding(new Insets(10, 18, 10, 18));
         bar.setAlignment(Pos.CENTER_LEFT);
-        bar.setStyle("-fx-background-color: #16213e;");
+        bar.setStyle(CARD_BG);
 
-        Label userLabel = new Label("Admin: " + admin.getUsername());
+        Label userLabel = new Label("Quick Setup · " + admin.getDisplayName());
         userLabel.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 13;");
         HBox spacer = new HBox();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Button logoutBtn = new Button("Logout");
-        logoutBtn.setStyle("-fx-background-color: #e94560; -fx-text-fill: white; "
-                + "-fx-font-weight: bold; -fx-cursor: hand;");
-        logoutBtn.setOnAction(e -> {
-            stage.close();
-            com.restaurant.Main.showLogin();
-        });
+        Button closeBtn = styledButton("Close");
+        closeBtn.setOnAction(e -> stage.close());
 
-        bar.getChildren().addAll(userLabel, spacer, logoutBtn);
+        bar.getChildren().addAll(userLabel, spacer, closeBtn);
         return bar;
     }
 
@@ -129,9 +136,7 @@ public class AdminDashboard {
         root.setPadding(new Insets(18));
         root.setStyle(DARK_BG);
 
-        Label heading = new Label("Restaurant Branches");
-        heading.setFont(Font.font("System", FontWeight.BOLD, 18));
-        heading.setStyle("-fx-text-fill: #e94560;");
+        Label heading = heading("Restaurant Branches");
 
         TableView<Branch> table = new TableView<>(branches);
         table.setStyle(CARD_BG);
@@ -143,7 +148,9 @@ public class AdminDashboard {
         TableColumn<Branch, String> locCol = new TableColumn<>("Location");
         locCol.setCellValueFactory(new PropertyValueFactory<>("location"));
         locCol.setPrefWidth(300);
-        table.getColumns().addAll(idCol, nameCol, locCol);
+        table.getColumns().add(idCol);
+        table.getColumns().add(nameCol);
+        table.getColumns().add(locCol);
         table.setPrefHeight(280);
 
         // Add branch form
@@ -153,26 +160,24 @@ public class AdminDashboard {
         TextField locField  = new TextField(); locField.setPromptText("Location / address");
         locField.setPrefWidth(250);
         Button addBtn = styledButton("Add Branch");
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
+        Label status = new Label();
 
         addBtn.setOnAction(e -> {
-            if (nameField.getText().isBlank()) { status.setText("Name required."); return; }
+            if (nameField.getText().isBlank()) { Ui.err(status, "Name required."); return; }
             Branch b = new Branch();
             b.setName(nameField.getText().trim());
             b.setLocation(locField.getText().trim());
-            try {
-                branchDAO.insert(b);
+            Ui.async(() -> branchDAO.insert(b), id -> {
                 loadBranches();
                 nameField.clear(); locField.clear();
-                status.setText("Branch created (ID " + b.getBranchId() + ")");
-            } catch (SQLException ex) {
-                status.setText("Error: " + ex.getMessage());
-            }
+                Ui.ok(status, "Branch created (ID " + id + ")");
+            }, status);
         });
 
-        form.getChildren().addAll(nameField, locField, addBtn, status);
-        root.getChildren().addAll(heading, table, new Label("Add new branch:") {{
-            setStyle(TEXT_W);}}, form);
+        Label formLabel = new Label("Add new branch:");
+        formLabel.setStyle(TEXT_W);
+        form.getChildren().addAll(nameField, locField, addBtn);
+        root.getChildren().addAll(heading, table, formLabel, form, status);
         tab.setContent(root);
         return tab;
     }
@@ -184,9 +189,7 @@ public class AdminDashboard {
         root.setPadding(new Insets(18));
         root.setStyle(DARK_BG);
 
-        Label heading = new Label("Create Employee Account");
-        heading.setFont(Font.font("System", FontWeight.BOLD, 18));
-        heading.setStyle("-fx-text-fill: #e94560;");
+        Label heading = heading("Create Employee Account");
 
         GridPane form = new GridPane();
         form.setHgap(12); form.setVgap(10);
@@ -196,10 +199,10 @@ public class AdminDashboard {
         branchBox.setPrefWidth(220);
 
         TextField userField = new TextField(); userField.setPromptText("Username");
-        PasswordField passField = new PasswordField(); passField.setPromptText("Password");
+        PasswordField passField = new PasswordField(); passField.setPromptText("Password (8+ chars, letter + digit)");
         TextField fullNameField = new TextField(); fullNameField.setPromptText("Full name");
         ComboBox<UserRole> roleBox = new ComboBox<>();
-        roleBox.getItems().addAll(UserRole.WAITER, UserRole.RECEPTIONIST);
+        roleBox.getItems().addAll(UserRole.WAITER, UserRole.RECEPTIONIST, UserRole.CHEF, UserRole.CASHIER);
         roleBox.setPromptText("Role");
 
         addRow(form, 0, "Branch:", branchBox);
@@ -208,30 +211,34 @@ public class AdminDashboard {
         addRow(form, 3, "Full Name:", fullNameField);
         addRow(form, 4, "Role:", roleBox);
 
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
+        Label status = new Label(); status.setWrapText(true);
         Button createBtn = styledButton("Create Employee");
         createBtn.setOnAction(e -> {
             if (branchBox.getValue() == null || userField.getText().isBlank()
                     || passField.getText().isBlank() || roleBox.getValue() == null) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("All fields are required.");
+                Ui.err(status, "All fields are required.");
                 return;
             }
+            String username = userField.getText().trim();
+            String problem = InputRules.checkUsername(username);
+            if (problem == null) problem = InputRules.checkPassword(passField.getText());
+            if (problem != null) { Ui.err(status, problem); return; }
+
             User u = new User();
-            u.setUsername(userField.getText().trim());
-            u.setPassword(passField.getText());
+            u.setUsername(username);
+            u.setPassword(passField.getText());     // hashed by UserDAO.insert
             u.setFullName(fullNameField.getText().trim());
             u.setRole(roleBox.getValue());
             u.setBranchId(branchBox.getValue().getBranchId());
-            try {
+            Ui.async(() -> {
+                if (userDAO.existsByUsername(username)) return false;
                 userDAO.insert(u);
-                status.setStyle("-fx-text-fill: #4ade80;");
-                status.setText("Account created: " + u.getUsername() + " [" + u.getRole() + "]");
+                return true;
+            }, created -> {
+                if (!created) { Ui.err(status, "The username \"" + username + "\" is already taken."); return; }
+                Ui.ok(status, "Account created: " + u.getUsername() + " [" + u.getRole() + "]");
                 userField.clear(); passField.clear(); fullNameField.clear();
-            } catch (SQLException ex) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Error: " + ex.getMessage());
-            }
+            }, status);
         });
 
         root.getChildren().addAll(heading, form, createBtn, status);
@@ -246,9 +253,7 @@ public class AdminDashboard {
         root.setPadding(new Insets(18));
         root.setStyle(DARK_BG);
 
-        Label heading = new Label("Add Table to Branch");
-        heading.setFont(Font.font("System", FontWeight.BOLD, 18));
-        heading.setStyle("-fx-text-fill: #e94560;");
+        Label heading = heading("Add Table to Branch");
 
         GridPane form = new GridPane();
         form.setHgap(12); form.setVgap(10);
@@ -256,7 +261,7 @@ public class AdminDashboard {
         ComboBox<Branch> branchBox = new ComboBox<>(branches);
         branchBox.setPromptText("Select branch");
         TextField tableNumField = new TextField(); tableNumField.setPromptText("e.g. T-01");
-        TextField capacityField = new TextField(); capacityField.setPromptText("Max seats");
+        TextField capacityField = new TextField(); capacityField.setPromptText("Max seats (1–20)");
         TextField locField      = new TextField(); locField.setPromptText("e.g. Window Side");
 
         addRow(form, 0, "Branch:", branchBox);
@@ -264,35 +269,38 @@ public class AdminDashboard {
         addRow(form, 2, "Capacity:", capacityField);
         addRow(form, 3, "Location:", locField);
 
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
+        Label status = new Label(); status.setWrapText(true);
         Button addBtn = styledButton("Add Table");
         addBtn.setOnAction(e -> {
             if (branchBox.getValue() == null || tableNumField.getText().isBlank()
                     || capacityField.getText().isBlank()) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Branch, number, and capacity are required.");
+                Ui.err(status, "Branch, number, and capacity are required.");
                 return;
             }
+            int cap;
             try {
-                int cap = Integer.parseInt(capacityField.getText().trim());
-                RestaurantTable t = new RestaurantTable();
-                t.setBranchId(branchBox.getValue().getBranchId());
-                t.setTableNumber(tableNumField.getText().trim());
-                t.setMaxCapacity(cap);
-                t.setLocationIdentifier(locField.getText().trim());
-                t.setStatus(TableStatus.FREE);
+                cap = Integer.parseInt(capacityField.getText().trim());
+            } catch (NumberFormatException nfe) {
+                Ui.err(status, "Capacity must be a number.");
+                return;
+            }
+            if (cap < 1 || cap > 20) { Ui.err(status, "Capacity must be between 1 and 20."); return; }
+            RestaurantTable t = new RestaurantTable();
+            t.setBranchId(branchBox.getValue().getBranchId());
+            t.setTableNumber(tableNumField.getText().trim());
+            t.setMaxCapacity(cap);
+            t.setLocationIdentifier(locField.getText().trim());
+            t.setStatus(TableStatus.FREE);
+            Ui.async(() -> {
+                if (tableDAO.existsNumber(t.getBranchId(), t.getTableNumber())) return false;
                 tableDAO.insert(t);
-                status.setStyle("-fx-text-fill: #4ade80;");
-                status.setText("Table " + t.getTableNumber() + " added (ID " + t.getTableId()
+                return true;
+            }, created -> {
+                if (!created) { Ui.err(status, "This branch already has a table " + t.getTableNumber() + "."); return; }
+                Ui.ok(status, "Table " + t.getTableNumber() + " added (ID " + t.getTableId()
                         + ") with " + cap + " seats auto-generated.");
                 tableNumField.clear(); capacityField.clear(); locField.clear();
-            } catch (NumberFormatException nfe) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Capacity must be a number.");
-            } catch (SQLException ex) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Error: " + ex.getMessage());
-            }
+            }, status);
         });
 
         root.getChildren().addAll(heading, form, addBtn, status);
@@ -307,9 +315,7 @@ public class AdminDashboard {
         root.setPadding(new Insets(18));
         root.setStyle(DARK_BG);
 
-        Label heading = new Label("Add Menu Item");
-        heading.setFont(Font.font("System", FontWeight.BOLD, 18));
-        heading.setStyle("-fx-text-fill: #e94560;");
+        Label heading = heading("Add Menu Item");
 
         GridPane form = new GridPane();
         form.setHgap(12); form.setVgap(10);
@@ -328,46 +334,49 @@ public class AdminDashboard {
         addRow(form, 3, "Description:", descField);
         addRow(form, 4, "Price ($):", priceField);
 
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
+        Label status = new Label(); status.setWrapText(true);
         Button addBtn = styledButton("Add Item");
         addBtn.setOnAction(e -> {
             if (branchBox.getValue() == null || sectionField.getText().isBlank()
                     || itemNameField.getText().isBlank() || priceField.getText().isBlank()) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Branch, section, item name, and price are required.");
+                Ui.err(status, "Branch, section, item name, and price are required.");
                 return;
             }
+            double price;
             try {
-                double price = Double.parseDouble(priceField.getText().trim());
-                Branch branch = branchBox.getValue();
+                price = Double.parseDouble(priceField.getText().trim());
+            } catch (NumberFormatException nfe) {
+                Ui.err(status, "Price must be a valid number.");
+                return;
+            }
+            if (price <= 0) { Ui.err(status, "Price must be greater than zero."); return; }
+            Branch branch = branchBox.getValue();
+            String sectionName = sectionField.getText().trim();
+            String itemName = itemNameField.getText().trim();
+            String desc = descField.getText().trim();
+            double finalPrice = Math.round(price * 100.0) / 100.0;
+
+            Ui.async(() -> {
                 Menu menu = menuDAO.getOrCreateMenu(branch.getBranchId());
 
                 // Find or create section
                 List<MenuSection> sections = menuDAO.findSectionsByMenu(menu.getMenuId());
                 MenuSection section = sections.stream()
-                        .filter(s -> s.getTitle().equalsIgnoreCase(sectionField.getText().trim()))
+                        .filter(s -> s.getTitle().equalsIgnoreCase(sectionName))
                         .findFirst()
                         .orElse(null);
                 if (section == null) {
-                    section = new MenuSection(0, menu.getMenuId(),
-                            sectionField.getText().trim(), "");
+                    section = new MenuSection(0, menu.getMenuId(), sectionName, "");
                     menuDAO.insertSection(section);
                 }
 
-                MenuItem item = new MenuItem(0, section.getSectionId(),
-                        itemNameField.getText().trim(), descField.getText().trim(), price);
+                MenuItem item = new MenuItem(0, section.getSectionId(), itemName, desc, finalPrice);
                 menuDAO.insertItem(item);
-
-                status.setStyle("-fx-text-fill: #4ade80;");
-                status.setText("Item \"" + item.getTitle() + "\" added to [" + section.getTitle() + "].");
+                return "Item \"" + item.getTitle() + "\" added to [" + section.getTitle() + "].";
+            }, msg -> {
+                Ui.ok(status, msg);
                 itemNameField.clear(); descField.clear(); priceField.clear();
-            } catch (NumberFormatException nfe) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Price must be a valid number.");
-            } catch (SQLException ex) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Error: " + ex.getMessage());
-            }
+            }, status);
         });
 
         root.getChildren().addAll(heading, form, addBtn, status);
@@ -377,11 +386,15 @@ public class AdminDashboard {
 
     // ── Helpers ──────────────────────────────────────────────
     private void loadBranches() {
-        try {
-            branches.setAll(branchDAO.findAll());
-        } catch (SQLException e) {
-            e.printStackTrace();
-        }
+        Ui.async(branchDAO::findAll, branches::setAll,
+                e -> System.err.println("[QuickSetup] " + Ui.messageOf(e)));
+    }
+
+    private Label heading(String text) {
+        Label heading = new Label(text);
+        heading.setFont(Font.font("System", FontWeight.BOLD, 18));
+        heading.setStyle("-fx-text-fill: #e94560;");
+        return heading;
     }
 
     private Button styledButton(String text) {

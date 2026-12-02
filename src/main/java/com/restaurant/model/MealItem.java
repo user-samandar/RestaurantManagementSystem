@@ -1,10 +1,11 @@
 package com.restaurant.model;
 
 /**
- * One line-item within a Meal — links a MenuIitem to a seat's meal
+ * One line-item within a Meal — links a MenuItem to a seat's meal
  * and records how many were ordered.
- * menuItemTitle and menuItemPrice are transient: loaded by the DAO
- * via a JOIN so the UI can display prices without a second query.
+ * menuItemTitle and menuItemPrice are loaded by the DAO via a JOIN so the
+ * UI can display them without a second query. The price is the one saved
+ * when the item was ordered, so later menu price changes don't alter bills.
  */
 public class MealItem {
     private int mealItemId;

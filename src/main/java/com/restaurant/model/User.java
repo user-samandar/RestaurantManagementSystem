@@ -1,30 +1,34 @@
 package com.restaurant.model;
 
 import com.restaurant.model.enums.UserRole;
+import com.restaurant.util.PasswordHasher;
 
 import java.time.LocalDateTime;
 
 /**
  * Represents an authenticated system user (employee).
  *
- * <p>The {@link UserRole} field drives dashboard routing after login:
- * {@code MANAGER} → Manager Dashboard, {@code RECEPTIONIST} → Reservation Dashboard,
- * {@code WAITER} → Order Dashboard.</p>
+ * <p>The {@link UserRole} field drives dashboard routing after login
+ * (see {@code DashboardRouter}): one dashboard per role.</p>
  *
  * <p><b>Encapsulation:</b> the password field has <em>no getter</em> —
  * once set, it can only be verified through {@link #checkPassword(String)}.
  * This prevents accidental leaking of credentials in logs or UI.</p>
+ *
+ * <p>The field holds a salted PBKDF2 hash (see {@link PasswordHasher}).
+ * Old plain-text values are still accepted once and replaced by a hash
+ * right after a successful login.</p>
  */
 public class User {
 
     private int userId;
     private String username;
-    private String password;   // write-only outside this class
+    private String password;   // PBKDF2 hash (or legacy plain text) — write-only outside this class
     private String fullName;
     private String email;
     private String phone;
     private UserRole role;
-    private Integer branchId;  // nullable — ADMINs are system-wide
+    private Integer branchId;  // nullable — managers without a branch are system-wide
     private boolean active;
     private LocalDateTime createdAt;
 
@@ -49,25 +53,32 @@ public class User {
     public void setUsername(String username)         { this.username = username; }
 
     /**
-     * Sets the password. For authentication, use {@link #checkPassword(String)}.
+     * Sets the password value — either a plain-text password that the DAO
+     * will hash on insert, or a hash loaded from the database.
+     * For authentication, use {@link #checkPassword(String)}.
      */
     public void setPassword(String password)        { this.password = password; }
 
     /**
-     * Verifies a candidate password against the stored value.
+     * Verifies a candidate password against the stored hash.
      *
      * @param candidate the plain-text password entered at login
      * @return {@code true} if it matches
      */
     public boolean checkPassword(String candidate) {
-        return this.password != null && this.password.equals(candidate);
+        return PasswordHasher.verify(candidate, this.password);
+    }
+
+    /** True when the stored value is plain text (or an outdated hash) and should be re-hashed. */
+    public boolean passwordNeedsUpgrade() {
+        return PasswordHasher.needsRehash(this.password);
     }
 
     /**
-     * Returns the raw password <b>for DAO persistence only</b>.
+     * Returns the stored password value <b>for DAO persistence only</b>.
      * <p>Do NOT use this in UI or logging code — use {@link #checkPassword}
      * for authentication instead. This exists solely so the DAO layer
-     * can write the password to the database.</p>
+     * can write the (hashed) password to the database.</p>
      */
     public String getPasswordForStorage() { return password; }
 
@@ -91,6 +102,11 @@ public class User {
 
     public LocalDateTime getCreatedAt()             { return createdAt; }
     public void setCreatedAt(LocalDateTime ts)      { this.createdAt = ts; }
+
+    /** Full name when known, otherwise the username — for greetings and lists. */
+    public String getDisplayName() {
+        return (fullName != null && !fullName.isBlank()) ? fullName : username;
+    }
 
     @Override
     public String toString() {

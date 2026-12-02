@@ -15,7 +15,9 @@ import java.util.function.Consumer;
 
 /**
  * Background <b>daemon thread</b> that periodically scans for upcoming
- * reservations and generates notification records.
+ * reservations and generates notification records. On the same tick it
+ * asks {@link ReservationService#refreshTableHolds()} to hold tables whose
+ * booking is near (status RESERVED) and release holds that are no longer needed.
  *
  * <h3>Multithreading Concepts Demonstrated:</h3>
  * <ul>
@@ -47,6 +49,7 @@ public class ReservationNotificationService {
 
     private final ReservationDAO reservationDAO;
     private final NotificationDAO notificationDAO;
+    private final ReservationService reservationService;
 
     private Thread daemonThread;
     private volatile boolean running = false;
@@ -64,6 +67,7 @@ public class ReservationNotificationService {
     public ReservationNotificationService() {
         this.reservationDAO = new ReservationDAO();
         this.notificationDAO = new NotificationDAO();
+        this.reservationService = new ReservationService();
     }
 
     // ── Lifecycle ───────────────────────────────────────────
@@ -116,6 +120,7 @@ public class ReservationNotificationService {
         while (running) {
             try {
                 checkUpcomingReservations();
+                reservationService.refreshTableHolds();
                 Thread.sleep(CHECK_INTERVAL_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -150,11 +155,12 @@ public class ReservationNotificationService {
             }
 
             String message = String.format(
-                    "Reminder: Reservation #%d for %d guest(s) at Table %d is at %s.",
-                    res.getReservationId(),
+                    "Reminder: %s — %d guest(s) at Table %s, %s (reservation #%d).",
+                    res.getCustomerName(),
                     res.getPeopleCount(),
-                    res.getTableId(),
-                    res.getTimeOfReservation().format(FMT)
+                    res.getTableNumber(),
+                    res.getTimeOfReservation().format(FMT),
+                    res.getReservationId()
             );
 
             Notification notification = new Notification();

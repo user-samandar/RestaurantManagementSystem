@@ -2,6 +2,9 @@ package com.restaurant.controller;
 
 import com.restaurant.dao.BranchDAO;
 import com.restaurant.dao.MenuDAO;
+import com.restaurant.dao.OrderDAO;
+import com.restaurant.dao.ReportDAO;
+import com.restaurant.dao.ReservationDAO;
 import com.restaurant.dao.TableDAO;
 import com.restaurant.dao.UserDAO;
 import com.restaurant.model.Branch;
@@ -11,12 +14,17 @@ import com.restaurant.model.RestaurantTable;
 import com.restaurant.model.User;
 import com.restaurant.model.enums.TableStatus;
 import com.restaurant.model.enums.UserRole;
+import com.restaurant.util.InputRules;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
+import javafx.scene.chart.BarChart;
+import javafx.scene.chart.CategoryAxis;
+import javafx.scene.chart.NumberAxis;
+import javafx.scene.chart.XYChart;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
@@ -25,6 +33,7 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
@@ -42,10 +51,25 @@ import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Manager Dashboard — full CRUD over workers, branches, tables, and menus.
+ * Manager Dashboard — overview, workers, branches, tables and menus.
+ *
+ * <ul>
+ *   <li><b>Overview</b>: today's revenue, open orders, unpaid bills, today's
+ *       bookings, table occupancy, 7-day revenue chart and best sellers.</li>
+ *   <li><b>Workers</b>: edit, approve new registrations, reset passwords.
+ *       A manager cannot delete, deactivate or demote their own account, and
+ *       the last active manager can never be removed.</li>
+ *   <li><b>Branches / Tables / Menu</b>: full CRUD. Anything that already has
+ *       history (orders, bills) is protected from hard deletion — deactivate
+ *       a branch or mark a dish unavailable instead.</li>
+ * </ul>
  *
  * CRITICAL: every database call runs on a background Thread.
  * Every UI update runs inside Platform.runLater().
@@ -55,12 +79,16 @@ public class ManagerDashboard {
     private static final String DARK_BG = "-fx-background-color: #1a1a2e;";
     private static final String CARD_BG = "-fx-background-color: #16213e;";
     private static final String ACCENT  = "#e94560";
+    private static final int    MAX_TABLE_SEATS = 20;
 
-    private final User       manager;
-    private final UserDAO    userDAO    = new UserDAO();
-    private final BranchDAO  branchDAO  = new BranchDAO();
-    private final TableDAO   tableDAO   = new TableDAO();
-    private final MenuDAO    menuDAO    = new MenuDAO();
+    private final User           manager;
+    private final UserDAO        userDAO        = new UserDAO();
+    private final BranchDAO      branchDAO      = new BranchDAO();
+    private final TableDAO       tableDAO       = new TableDAO();
+    private final MenuDAO        menuDAO        = new MenuDAO();
+    private final OrderDAO       orderDAO       = new OrderDAO();
+    private final ReportDAO      reportDAO      = new ReportDAO();
+    private final ReservationDAO reservationDAO = new ReservationDAO();
 
     // Shared lists — branches is referenced by every tab's ComboBox
     private final ObservableList<Branch>          branches = FXCollections.observableArrayList();
@@ -70,6 +98,9 @@ public class ManagerDashboard {
     private final ObservableList<MenuItem>        items    = FXCollections.observableArrayList();
 
     private final Stage stage = new Stage();
+    private final Label pendingLbl = new Label();
+    private ComboBox<Branch> overviewBranch;
+    private Label workersStatus;
 
     private ManagerDashboard(User manager) { this.manager = manager; }
 
@@ -88,6 +119,7 @@ public class ManagerDashboard {
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
         tabs.setStyle(DARK_BG);
         tabs.getTabs().addAll(
+                buildOverviewTab(),
                 buildWorkersTab(),
                 buildBranchesTab(),
                 buildTablesTab(),
@@ -100,11 +132,29 @@ public class ManagerDashboard {
         root.setTop(buildTopBar());
         root.setCenter(tabs);
 
-        stage.setScene(new Scene(root, 1140, 760));
+        stage.setScene(new Scene(root, 1180, 780));
         stage.show();
 
-        // Prime the shared branches list so every tab's ComboBox is populated
-        loadBranchesAsync(new Label());
+        // Prime the shared branches list so every tab's ComboBox is populated,
+        // then show the first branch in the overview and every worker
+        // (workers after branches, so the Branch column can show names).
+        new Thread(() -> {
+            try {
+                List<Branch> list = branchDAO.findAll();
+                Platform.runLater(() -> {
+                    branches.setAll(list);
+                    // Overview starts on the manager's own branch, else the oldest one
+                    list.stream()
+                            .filter(b -> manager.getBranchId() != null && b.getBranchId() == manager.getBranchId())
+                            .findFirst()
+                            .or(() -> list.stream().min(java.util.Comparator.comparingInt(Branch::getBranchId)))
+                            .ifPresent(overviewBranch::setValue);
+                    loadWorkersAsync(null, workersStatus);
+                });
+            } catch (SQLException ex) {
+                Platform.runLater(() -> setErr(pendingLbl, ex.getMessage()));
+            }
+        }).start();
     }
 
     private HBox buildTopBar() {
@@ -113,16 +163,163 @@ public class ManagerDashboard {
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setStyle(CARD_BG);
 
-        Label who = new Label("Manager: " + manager.getUsername());
+        Label who = new Label("Manager: " + manager.getDisplayName());
         who.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 13;");
+        pendingLbl.setStyle("-fx-text-fill: #fbbf24; -fx-font-weight: bold;");
         HBox spacer = new HBox();
         HBox.setHgrow(spacer, Priority.ALWAYS);
+
+        Button setupBtn = Ui.secondaryButton("Quick Setup");
+        setupBtn.setOnAction(e -> AdminDashboard.open(manager, this::refreshAfterSetup));
 
         Button logoutBtn = styledBtn("Logout");
         logoutBtn.setOnAction(e -> { stage.close(); com.restaurant.Main.showLogin(); });
 
-        bar.getChildren().addAll(who, spacer, logoutBtn);
+        bar.getChildren().addAll(who, pendingLbl, spacer, setupBtn, logoutBtn);
         return bar;
+    }
+
+    /** Called when the Quick Setup window closes. */
+    private void refreshAfterSetup() {
+        loadBranchesAsync(new Label());
+        loadWorkersAsync(null, workersStatus);
+    }
+
+    // ══════════════ TAB 0 — OVERVIEW ═════════════════════════
+
+    private Tab buildOverviewTab() {
+        Tab tab = new Tab("Overview");
+        VBox root = new VBox(14);
+        root.setPadding(new Insets(16));
+        root.setStyle(DARK_BG);
+
+        Label heading = label("Branch Overview", 18, ACCENT, true);
+        overviewBranch = new ComboBox<>(branches);
+        overviewBranch.setPromptText("Select branch");
+        overviewBranch.setPrefWidth(240);
+        Button refreshBtn = styledBtn("Refresh");
+        Label status = new Label(); status.setStyle("-fx-text-fill: #a8a8b3;");
+        HBox bar = new HBox(10, label("Branch:", 13, "#e0e0e0", false), overviewBranch, refreshBtn, status);
+        bar.setAlignment(Pos.CENTER_LEFT);
+
+        Label revenueToday = statValue();
+        Label openOrders   = statValue();
+        Label unpaidBills  = statValue();
+        Label bookings     = statValue();
+        Label occupancy    = statValue();
+        HBox stats = new HBox(12,
+                statCard("Revenue today", revenueToday),
+                statCard("Open orders", openOrders),
+                statCard("Bills awaiting payment", unpaidBills),
+                statCard("Bookings today", bookings),
+                statCard("Tables occupied", occupancy));
+
+        CategoryAxis xAxis = new CategoryAxis();
+        NumberAxis   yAxis = new NumberAxis();
+        BarChart<String, Number> chart = new BarChart<>(xAxis, yAxis);
+        chart.setLegendVisible(false);
+        chart.setAnimated(false);
+        chart.setPrefHeight(300);
+        chart.setStyle("-fx-background-color: #16213e; -fx-padding: 10;");
+        VBox chartBox = new VBox(8, label("Revenue — last 7 days (USD)", 14, "#e0e0e0", true), chart);
+        VBox.setVgrow(chart, Priority.ALWAYS);
+        HBox.setHgrow(chartBox, Priority.ALWAYS);
+
+        ListView<String> topList = new ListView<>();
+        topList.setPrefWidth(330);
+        topList.setPlaceholder(new Label("No orders in the last 30 days."));
+        topList.setStyle("-fx-font-size: 13;");
+        VBox topBox = new VBox(8, label("Best sellers — last 30 days", 14, "#e0e0e0", true), topList);
+        VBox.setVgrow(topList, Priority.ALWAYS);
+
+        HBox lower = new HBox(14, chartBox, topBox);
+        VBox.setVgrow(lower, Priority.ALWAYS);
+
+        Runnable load = () -> {
+            Branch b = overviewBranch.getValue();
+            if (b == null) { status.setText("Select a branch."); return; }
+            int bid = b.getBranchId();
+            status.setText("Loading…");
+            new Thread(() -> {
+                try {
+                    double rev  = reportDAO.revenueOn(bid, LocalDate.now());
+                    int open    = reportDAO.countOpenOrders(bid);
+                    int unpaid  = reportDAO.countUnpaidBills(bid);
+                    int booked  = reservationDAO.countForDay(bid, LocalDate.now());
+                    int occ     = reportDAO.countOccupiedTables(bid);
+                    int total   = reportDAO.countTables(bid);
+                    Map<LocalDate, Double> days = reportDAO.revenueByDay(bid, 7);
+                    List<ReportDAO.TopItem> top = reportDAO.topItems(bid, 30, 8);
+                    int pending = userDAO.countPending();
+                    Platform.runLater(() -> {
+                        revenueToday.setText(Ui.money(rev));
+                        openOrders.setText(String.valueOf(open));
+                        unpaidBills.setText(String.valueOf(unpaid));
+                        bookings.setText(String.valueOf(booked));
+                        occupancy.setText(occ + " / " + total);
+
+                        XYChart.Series<String, Number> series = new XYChart.Series<>();
+                        DateTimeFormatter f = DateTimeFormatter.ofPattern("EEE d");
+                        days.forEach((d, v) -> series.getData().add(new XYChart.Data<>(d.format(f), v)));
+                        chart.getData().setAll(List.of(series));
+                        Platform.runLater(() -> styleChart(chart, xAxis, yAxis));   // after the bars exist
+
+                        List<String> lines = new ArrayList<>();
+                        int rank = 1;
+                        for (ReportDAO.TopItem t : top) {
+                            lines.add(String.format("%d. %s — %d sold (%s)", rank++, t.title(), t.quantity(), Ui.money(t.revenue())));
+                        }
+                        topList.getItems().setAll(lines);
+                        showPending(pending);
+                        status.setText("Updated " + java.time.LocalTime.now().format(Ui.TIME) + ".");
+                    });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(status, ex.getMessage()));
+                }
+            }).start();
+        };
+        overviewBranch.valueProperty().addListener((obs, o, n) -> load.run());
+        refreshBtn.setOnAction(e -> load.run());
+
+        root.getChildren().addAll(heading, bar, stats, lower);
+        ScrollPane scroll = Ui.scroll(root);
+        scroll.setFitToHeight(true);
+        tab.setContent(scroll);
+        return tab;
+    }
+
+    /** Dark-theme the chart once its parts exist (they are created on first layout). */
+    private void styleChart(BarChart<String, Number> chart, CategoryAxis x, NumberAxis y) {
+        x.setTickLabelFill(javafx.scene.paint.Color.web("#a8a8b3"));
+        y.setTickLabelFill(javafx.scene.paint.Color.web("#a8a8b3"));
+        javafx.scene.Node plot = chart.lookup(".chart-plot-background");
+        if (plot != null) plot.setStyle("-fx-background-color: #1a1a2e;");
+        for (javafx.scene.Node n : chart.lookupAll(".axis-label")) n.setStyle("-fx-text-fill: #a8a8b3;");
+        for (javafx.scene.Node n : chart.lookupAll(".chart-bar")) n.setStyle("-fx-bar-fill: #e94560;");
+        for (javafx.scene.Node n : chart.lookupAll(".chart-horizontal-grid-lines")) n.setStyle("-fx-stroke: #24304f;");
+        for (javafx.scene.Node n : chart.lookupAll(".chart-vertical-grid-lines")) n.setStyle("-fx-stroke: transparent;");
+    }
+
+    private Label statValue() {
+        Label l = new Label("—");
+        l.setFont(Font.font("System", FontWeight.BOLD, 24));
+        l.setStyle("-fx-text-fill: #e0e0e0;");
+        return l;
+    }
+
+    private VBox statCard(String title, Label value) {
+        Label t = new Label(title);
+        t.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 12;");
+        VBox card = new VBox(6, t, value);
+        card.setPadding(new Insets(14));
+        card.setPrefWidth(200);
+        card.setStyle(CARD_BG + " -fx-background-radius: 8;");
+        HBox.setHgrow(card, Priority.ALWAYS);
+        return card;
+    }
+
+    private void showPending(int pending) {
+        pendingLbl.setText(pending > 0 ? pending + " account(s) waiting for approval — see Workers" : "");
     }
 
     // ══════════════ TAB 1 — WORKERS ══════════════════════════
@@ -136,27 +333,28 @@ public class ManagerDashboard {
         Label heading   = label("Worker Management", 18, ACCENT, true);
         Label tabStatus = new Label();
         tabStatus.setStyle("-fx-text-fill: #4ade80;");
+        workersStatus = tabStatus;
 
         // Filter bar
         ComboBox<Branch> filterBranch = new ComboBox<>(branches);
         filterBranch.setPromptText("All Branches");
         filterBranch.setPrefWidth(220);
         Button loadBtn = styledBtn("Load Workers");
+        Button allBtn  = Ui.secondaryButton("Show All");
         HBox filterBar = new HBox(10,
-                label("Branch:", 13, "#e0e0e0", false), filterBranch, loadBtn, tabStatus);
+                label("Branch:", 13, "#e0e0e0", false), filterBranch, loadBtn, allBtn, tabStatus);
         filterBar.setAlignment(Pos.CENTER_LEFT);
 
         // Workers table
         TableView<User> workerTable = new TableView<>(workers);
         workerTable.setStyle(CARD_BG);
-        workerTable.getColumns().addAll(
-                col("ID",        "userId",   50),
-                col("Username",  "username", 130),
-                col("Full Name", "fullName", 160),
-                col("Role",      "role",     110),
-                col("Branch",    "branchId", 75),
-                col("Active",    "active",   65)
-        );
+        workerTable.getColumns().add(col("ID",        "userId",   50));
+        workerTable.getColumns().add(col("Username",  "username", 130));
+        workerTable.getColumns().add(col("Full Name", "fullName", 160));
+        workerTable.getColumns().add(col("Role",      "role",     110));
+        workerTable.getColumns().add(Ui.computed("Branch", 120, (User u) -> branchName(u.getBranchId())));
+        workerTable.getColumns().add(Ui.computed("Status", 120, (User u) -> u.isActive() ? "Active" : "Pending / inactive"));
+        workerTable.setPlaceholder(new Label("No workers loaded."));
         VBox.setVgrow(workerTable, Priority.ALWAYS);
 
         // Edit panel (right side)
@@ -168,6 +366,7 @@ public class ManagerDashboard {
         editRole.setPrefWidth(180);
         ComboBox<Branch> editBranch = new ComboBox<>(branches);
         editBranch.setPrefWidth(180);
+        editBranch.setPromptText("No branch (all)");
         CheckBox editActive = new CheckBox("Active");
         editActive.setStyle("-fx-text-fill: #e0e0e0;");
         PasswordField newPassField = new PasswordField();
@@ -176,6 +375,7 @@ public class ManagerDashboard {
         editStatus.setStyle("-fx-text-fill: #a8a8b3;");
         editStatus.setWrapText(true);
 
+        Button approveBtn = Ui.button("Approve Account");
         Button saveBtn   = styledBtn("Save Changes");
         Button setPwdBtn = styledBtn("Set Password");
         Button deleteBtn = dangerBtn("Delete Worker");
@@ -189,6 +389,7 @@ public class ManagerDashboard {
 
         VBox editPanel = new VBox(10,
                 label("Edit Selected Worker", 14, "#e0e0e0", true),
+                approveBtn,
                 editForm, saveBtn,
                 new Separator(),
                 label("Change Password", 13, "#e0e0e0", true),
@@ -197,34 +398,70 @@ public class ManagerDashboard {
                 deleteBtn, editStatus);
         editPanel.setPadding(new Insets(12));
         editPanel.setStyle(CARD_BG);
-        editPanel.setPrefWidth(272);
-        editPanel.setMinWidth(272);
+        editPanel.setPrefWidth(292);
+        editPanel.setMinWidth(292);
 
         // Populate edit panel when a row is selected
         workerTable.getSelectionModel().selectedItemProperty().addListener((obs, old, sel) -> {
             if (sel == null) return;
             editName.setText(sel.getFullName() != null ? sel.getFullName() : "");
             editRole.setValue(sel.getRole());
+            // Always reset first — a worker without a branch must not inherit the previous selection
+            editBranch.setValue(null);
             branches.stream()
-                    .filter(b -> b.getBranchId() ==
-                            (sel.getBranchId() != null ? sel.getBranchId() : -1))
+                    .filter(b -> sel.getBranchId() != null && b.getBranchId() == sel.getBranchId())
                     .findFirst().ifPresent(editBranch::setValue);
             editActive.setSelected(sel.isActive());
+            approveBtn.setDisable(sel.isActive());
             editStatus.setStyle("-fx-text-fill: #a8a8b3;");
-            editStatus.setText("Editing: " + sel.getUsername());
+            editStatus.setText("Editing: " + sel.getUsername()
+                    + (sel.getEmail() != null ? " · " + sel.getEmail() : ""));
+        });
+
+        // Approve a self-registered account
+        approveBtn.setOnAction(e -> {
+            User sel = workerTable.getSelectionModel().getSelectedItem();
+            if (sel == null) { setErr(editStatus, "Select a worker first."); return; }
+            if (sel.isActive()) { setErr(editStatus, sel.getUsername() + " is already active."); return; }
+            new Thread(() -> {
+                try {
+                    userDAO.setActive(sel.getUserId(), true);
+                    Platform.runLater(() -> {
+                        setOk(editStatus, "Approved " + sel.getUsername() + " — they can sign in now.");
+                        loadWorkersAsync(filterBranch.getValue(), tabStatus);
+                    });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(editStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         // Save changes
         saveBtn.setOnAction(e -> {
             User sel = workerTable.getSelectionModel().getSelectedItem();
             if (sel == null) { setErr(editStatus, "Select a worker first."); return; }
-            sel.setFullName(editName.getText().trim());
-            if (editRole.getValue() != null) sel.setRole(editRole.getValue());
-            sel.setBranchId(editBranch.getValue() != null
-                    ? editBranch.getValue().getBranchId() : null);
-            sel.setActive(editActive.isSelected());
+            boolean self = sel.getUserId() == manager.getUserId();
+            if (self && !editActive.isSelected()) { setErr(editStatus, "You cannot deactivate your own account."); return; }
+            if (self && editRole.getValue() != UserRole.MANAGER) { setErr(editStatus, "You cannot remove your own manager role."); return; }
+            UserRole newRole = editRole.getValue() != null ? editRole.getValue() : sel.getRole();
+            Integer newBranch = editBranch.getValue() != null ? editBranch.getValue().getBranchId() : null;
+            if (newBranch == null && newRole != UserRole.MANAGER) {
+                setErr(editStatus, "Staff other than managers must belong to a branch."); return;
+            }
+            boolean removesManager = sel.getRole() == UserRole.MANAGER && sel.isActive()
+                    && (newRole != UserRole.MANAGER || !editActive.isSelected());
+            String newName = editName.getText().trim();
+            boolean newActive = editActive.isSelected();
             new Thread(() -> {
                 try {
+                    if (removesManager && userDAO.countOtherActiveManagers(sel.getUserId()) == 0) {
+                        Platform.runLater(() -> setErr(editStatus, "This is the last active manager — keep at least one."));
+                        return;
+                    }
+                    sel.setFullName(newName);
+                    sel.setRole(newRole);
+                    sel.setBranchId(newBranch);
+                    sel.setActive(newActive);
                     userDAO.update(sel);
                     Platform.runLater(() -> {
                         setOk(editStatus, "Saved: " + sel.getUsername());
@@ -240,7 +477,8 @@ public class ManagerDashboard {
         setPwdBtn.setOnAction(e -> {
             User sel = workerTable.getSelectionModel().getSelectedItem();
             if (sel == null)              { setErr(editStatus, "Select a worker first."); return; }
-            if (newPassField.getText().isBlank()) { setErr(editStatus, "Enter a password."); return; }
+            String problem = InputRules.checkPassword(newPassField.getText());
+            if (problem != null) { setErr(editStatus, problem); return; }
             String pwd = newPassField.getText();
             new Thread(() -> {
                 try {
@@ -259,11 +497,18 @@ public class ManagerDashboard {
         deleteBtn.setOnAction(e -> {
             User sel = workerTable.getSelectionModel().getSelectedItem();
             if (sel == null) { setErr(editStatus, "Select a worker first."); return; }
-            confirm("Delete worker \"" + sel.getUsername() + "\"? This cannot be undone.")
+            if (sel.getUserId() == manager.getUserId()) { setErr(editStatus, "You cannot delete your own account."); return; }
+            confirm("Delete worker \"" + sel.getUsername() + "\"? This cannot be undone.\n"
+                    + "Tip: unticking Active keeps their history instead.")
                     .ifPresent(bt -> {
                         if (bt != ButtonType.OK) return;
                         new Thread(() -> {
                             try {
+                                if (sel.getRole() == UserRole.MANAGER && sel.isActive()
+                                        && userDAO.countOtherActiveManagers(sel.getUserId()) == 0) {
+                                    Platform.runLater(() -> setErr(editStatus, "This is the last active manager — keep at least one."));
+                                    return;
+                                }
                                 userDAO.delete(sel.getUserId());
                                 Platform.runLater(() -> {
                                     workers.remove(sel);
@@ -277,6 +522,7 @@ public class ManagerDashboard {
         });
 
         loadBtn.setOnAction(e -> loadWorkersAsync(filterBranch.getValue(), tabStatus));
+        allBtn.setOnAction(e -> { filterBranch.setValue(null); loadWorkersAsync(null, tabStatus); });
 
         HBox content = new HBox(10, workerTable, editPanel);
         HBox.setHgrow(workerTable, Priority.ALWAYS);
@@ -304,12 +550,10 @@ public class ManagerDashboard {
 
         TableView<Branch> branchTable = new TableView<>(displayBranches);
         branchTable.setStyle(CARD_BG);
-        branchTable.getColumns().addAll(
-                col("ID",       "branchId", 50),
-                col("Name",     "name",     200),
-                col("Location", "location", 260),
-                col("Active",   "active",   65)
-        );
+        branchTable.getColumns().add(col("ID",       "branchId", 50));
+        branchTable.getColumns().add(col("Name",     "name",     200));
+        branchTable.getColumns().add(col("Location", "location", 260));
+        branchTable.getColumns().add(col("Active",   "active",   65));
         branchTable.setPrefHeight(260);
 
         CheckBox showInactiveChk = new CheckBox("Show Inactive");
@@ -381,21 +625,35 @@ public class ManagerDashboard {
         deleteBtn.setOnAction(e -> {
             Branch sel = branchTable.getSelectionModel().getSelectedItem();
             if (sel == null) { setErr(tabStatus, "Select a branch first."); return; }
-            confirm("Permanently delete branch \"" + sel.getName() + "\"? This cannot be undone.")
-                    .ifPresent(bt -> {
-                        if (bt != ButtonType.OK) return;
-                        new Thread(() -> {
-                            try {
-                                branchDAO.delete(sel.getBranchId());
-                                Platform.runLater(() -> {
-                                    setOk(tabStatus, "Deleted: " + sel.getName());
-                                    reloadDisplay.run();
+            new Thread(() -> {
+                try {
+                    boolean busy = branchDAO.hasDependents(sel.getBranchId());
+                    Platform.runLater(() -> {
+                        if (busy) {
+                            setErr(tabStatus, sel.getName() + " still has tables or staff (and their history). "
+                                    + "Deactivate it instead.");
+                            return;
+                        }
+                        confirm("Permanently delete branch \"" + sel.getName() + "\"? This cannot be undone.")
+                                .ifPresent(bt -> {
+                                    if (bt != ButtonType.OK) return;
+                                    new Thread(() -> {
+                                        try {
+                                            branchDAO.delete(sel.getBranchId());
+                                            Platform.runLater(() -> {
+                                                setOk(tabStatus, "Deleted: " + sel.getName());
+                                                reloadDisplay.run();
+                                            });
+                                        } catch (SQLException ex) {
+                                            Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
+                                        }
+                                    }).start();
                                 });
-                            } catch (SQLException ex) {
-                                Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
-                            }
-                        }).start();
                     });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         HBox actionBar = new HBox(10, deactivateBtn, reactivateBtn, deleteBtn,
@@ -453,6 +711,9 @@ public class ManagerDashboard {
 
         ComboBox<Branch> branchSel = new ComboBox<>(branches);
         branchSel.setPromptText("Select branch"); branchSel.setPrefWidth(220);
+        branchSel.valueProperty().addListener((obs, o, n) -> {
+            if (n != null) loadTablesAsync(n.getBranchId(), tabStatus);
+        });
         Button loadBtn = styledBtn("Load Tables");
         HBox filterBar = new HBox(10,
                 label("Branch:", 13, "#e0e0e0", false), branchSel, loadBtn, tabStatus);
@@ -460,13 +721,11 @@ public class ManagerDashboard {
 
         TableView<RestaurantTable> tableView = new TableView<>(tables);
         tableView.setStyle(CARD_BG);
-        tableView.getColumns().addAll(
-                col("ID",       "tableId",            55),
-                col("Table #",  "tableNumber",        100),
-                col("Capacity", "maxCapacity",        90),
-                col("Location", "locationIdentifier", 200),
-                col("Status",   "status",             110)
-        );
+        tableView.getColumns().add(col("ID",       "tableId",            55));
+        tableView.getColumns().add(col("Table #",  "tableNumber",        100));
+        tableView.getColumns().add(col("Capacity", "maxCapacity",        90));
+        tableView.getColumns().add(col("Location", "locationIdentifier", 200));
+        tableView.getColumns().add(col("Status",   "status",             110));
         VBox.setVgrow(tableView, Priority.ALWAYS);
 
         Button deleteBtn  = dangerBtn("Delete Selected");
@@ -475,21 +734,35 @@ public class ManagerDashboard {
         deleteBtn.setOnAction(e -> {
             RestaurantTable sel = tableView.getSelectionModel().getSelectedItem();
             if (sel == null) { setErr(tabStatus, "Select a table first."); return; }
-            confirm("Delete table " + sel.getTableNumber() + "? All its seats will also be removed.")
-                    .ifPresent(bt -> {
-                        if (bt != ButtonType.OK) return;
-                        new Thread(() -> {
-                            try {
-                                tableDAO.delete(sel.getTableId());
-                                Platform.runLater(() -> {
-                                    tables.remove(sel);
-                                    setOk(tabStatus, "Deleted table " + sel.getTableNumber());
+            new Thread(() -> {
+                try {
+                    int history = orderDAO.countByTable(sel.getTableId()) + tableDAO.countReservations(sel.getTableId());
+                    Platform.runLater(() -> {
+                        if (history > 0) {
+                            setErr(tabStatus, "Table " + sel.getTableNumber() + " has orders or reservations on record "
+                                    + "and is kept for the history.");
+                            return;
+                        }
+                        confirm("Delete table " + sel.getTableNumber() + "? All its seats will also be removed.")
+                                .ifPresent(bt -> {
+                                    if (bt != ButtonType.OK) return;
+                                    new Thread(() -> {
+                                        try {
+                                            tableDAO.delete(sel.getTableId());
+                                            Platform.runLater(() -> {
+                                                tables.remove(sel);
+                                                setOk(tabStatus, "Deleted table " + sel.getTableNumber());
+                                            });
+                                        } catch (SQLException ex) {
+                                            Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
+                                        }
+                                    }).start();
                                 });
-                            } catch (SQLException ex) {
-                                Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
-                            }
-                        }).start();
                     });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(tabStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         loadBtn.setOnAction(e -> {
@@ -508,7 +781,7 @@ public class ManagerDashboard {
         // Add table form
         GridPane form = new GridPane(); form.setHgap(10); form.setVgap(8);
         TextField numField = new TextField(); numField.setPromptText("e.g. T-01");
-        TextField capField = new TextField(); capField.setPromptText("Seats");
+        TextField capField = new TextField(); capField.setPromptText("Seats (1–" + MAX_TABLE_SEATS + ")");
         TextField locFld   = new TextField(); locFld.setPromptText("e.g. Window Side");
         formRow(form, 0, "Table #:",   numField);
         formRow(form, 1, "Capacity:",  capField);
@@ -522,30 +795,39 @@ public class ManagerDashboard {
             if (numField.getText().isBlank() || capField.getText().isBlank()) {
                 setErr(addStatus, "Table # and capacity required."); return;
             }
+            int cap;
             try {
-                int cap = Integer.parseInt(capField.getText().trim());
-                RestaurantTable t = new RestaurantTable();
-                t.setBranchId(branch.getBranchId());
-                t.setTableNumber(numField.getText().trim());
-                t.setMaxCapacity(cap);
-                t.setLocationIdentifier(locFld.getText().trim());
-                t.setStatus(TableStatus.FREE);
-                new Thread(() -> {
-                    try {
-                        tableDAO.insert(t);
-                        Platform.runLater(() -> {
-                            setOk(addStatus, "Added: " + t.getTableNumber()
-                                    + " (ID " + t.getTableId() + ", " + cap + " seats)");
-                            numField.clear(); capField.clear(); locFld.clear();
-                            loadTablesAsync(branch.getBranchId(), tabStatus);
-                        });
-                    } catch (SQLException ex) {
-                        Platform.runLater(() -> setErr(addStatus, ex.getMessage()));
-                    }
-                }).start();
+                cap = Integer.parseInt(capField.getText().trim());
             } catch (NumberFormatException nfe) {
-                setErr(addStatus, "Capacity must be a number.");
+                setErr(addStatus, "Capacity must be a number."); return;
             }
+            if (cap < 1 || cap > MAX_TABLE_SEATS) {
+                setErr(addStatus, "Capacity must be between 1 and " + MAX_TABLE_SEATS + "."); return;
+            }
+            RestaurantTable t = new RestaurantTable();
+            t.setBranchId(branch.getBranchId());
+            t.setTableNumber(numField.getText().trim());
+            t.setMaxCapacity(cap);
+            t.setLocationIdentifier(locFld.getText().trim());
+            t.setStatus(TableStatus.FREE);
+            new Thread(() -> {
+                try {
+                    if (tableDAO.existsNumber(branch.getBranchId(), t.getTableNumber())) {
+                        Platform.runLater(() -> setErr(addStatus, branch.getName() + " already has a table "
+                                + t.getTableNumber() + "."));
+                        return;
+                    }
+                    tableDAO.insert(t);
+                    Platform.runLater(() -> {
+                        setOk(addStatus, "Added: " + t.getTableNumber()
+                                + " (ID " + t.getTableId() + ", " + cap + " seats)");
+                        numField.clear(); capField.clear(); locFld.clear();
+                        loadTablesAsync(branch.getBranchId(), tabStatus);
+                    });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(addStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         root.getChildren().addAll(heading, filterBar, tableView, actionBar,
@@ -568,6 +850,9 @@ public class ManagerDashboard {
 
         ComboBox<Branch> branchSel = new ComboBox<>(branches);
         branchSel.setPromptText("Select branch"); branchSel.setPrefWidth(220);
+        branchSel.valueProperty().addListener((obs, o, n) -> {
+            if (n != null) loadSectionsAsync(n.getBranchId(), globalStatus);
+        });
         Button loadMenuBtn = styledBtn("Load Menu");
         HBox branchBar = new HBox(10,
                 label("Branch:", 13, "#e0e0e0", false), branchSel, loadMenuBtn, globalStatus);
@@ -581,6 +866,7 @@ public class ManagerDashboard {
         TextField secTitle = new TextField(); secTitle.setPromptText("Section title");
         TextField secDesc  = new TextField(); secDesc.setPromptText("Description");
         Label secStatus = new Label(); secStatus.setStyle("-fx-text-fill: #4ade80;");
+        secStatus.setWrapText(true);
 
         Button addSecBtn  = styledBtn("Add");
         Button saveSecBtn = styledBtn("Save Edit");
@@ -639,22 +925,36 @@ public class ManagerDashboard {
         delSecBtn.setOnAction(e -> {
             MenuSection sel = sectionList.getSelectionModel().getSelectedItem();
             if (sel == null) { setErr(secStatus, "Select section first."); return; }
-            confirm("Delete section \"" + sel.getTitle() + "\" and ALL its items?")
-                    .ifPresent(bt -> {
-                        if (bt != ButtonType.OK) return;
-                        new Thread(() -> {
-                            try {
-                                menuDAO.deleteSection(sel.getSectionId());
-                                Platform.runLater(() -> {
-                                    sections.remove(sel);
-                                    items.clear();
-                                    setOk(secStatus, "Deleted: " + sel.getTitle());
+            new Thread(() -> {
+                try {
+                    boolean used = menuDAO.isSectionUsed(sel.getSectionId());
+                    Platform.runLater(() -> {
+                        if (used) {
+                            setErr(secStatus, "Dishes in \"" + sel.getTitle() + "\" appear on past orders. "
+                                    + "Mark them unavailable instead.");
+                            return;
+                        }
+                        confirm("Delete section \"" + sel.getTitle() + "\" and ALL its items?")
+                                .ifPresent(bt -> {
+                                    if (bt != ButtonType.OK) return;
+                                    new Thread(() -> {
+                                        try {
+                                            menuDAO.deleteSection(sel.getSectionId());
+                                            Platform.runLater(() -> {
+                                                sections.remove(sel);
+                                                items.clear();
+                                                setOk(secStatus, "Deleted: " + sel.getTitle());
+                                            });
+                                        } catch (SQLException ex) {
+                                            Platform.runLater(() -> setErr(secStatus, ex.getMessage()));
+                                        }
+                                    }).start();
                                 });
-                            } catch (SQLException ex) {
-                                Platform.runLater(() -> setErr(secStatus, ex.getMessage()));
-                            }
-                        }).start();
                     });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(secStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         VBox secPanel = new VBox(8,
@@ -671,12 +971,10 @@ public class ManagerDashboard {
         // ── Items panel (right) ───────────────────────────
         TableView<MenuItem> itemTable = new TableView<>(items);
         itemTable.setStyle(CARD_BG);
-        itemTable.getColumns().addAll(
-                col("ID",    "itemId",    50),
-                col("Title", "title",     180),
-                col("Price", "price",     80),
-                col("Avail", "available", 55)
-        );
+        itemTable.getColumns().add(col("ID",    "itemId",    50));
+        itemTable.getColumns().add(col("Title", "title",     200));
+        itemTable.getColumns().add(Ui.moneyCol("Price", 80, MenuItem::getPrice));
+        itemTable.getColumns().add(Ui.computed("Available", 80, (MenuItem m) -> m.isAvailable() ? "Yes" : "No"));
         itemTable.setPrefHeight(180);
 
         TextField itemTitle = new TextField(); itemTitle.setPromptText("Item title");
@@ -685,12 +983,13 @@ public class ManagerDashboard {
         CheckBox  itemAvail = new CheckBox("Available");
         itemAvail.setSelected(true); itemAvail.setStyle("-fx-text-fill: #e0e0e0;");
         Label itemStatus = new Label(); itemStatus.setStyle("-fx-text-fill: #4ade80;");
+        itemStatus.setWrapText(true);
 
         itemTable.getSelectionModel().selectedItemProperty().addListener((obs, old, sel) -> {
             if (sel == null) return;
             itemTitle.setText(sel.getTitle());
             itemDesc.setText(sel.getDescription() != null ? sel.getDescription() : "");
-            itemPrice.setText(String.valueOf(sel.getPrice()));
+            itemPrice.setText(String.format(java.util.Locale.ROOT, "%.2f", sel.getPrice()));
             itemAvail.setSelected(sel.isAvailable());
         });
 
@@ -704,26 +1003,23 @@ public class ManagerDashboard {
             if (itemTitle.getText().isBlank() || itemPrice.getText().isBlank()) {
                 setErr(itemStatus, "Title and price required."); return;
             }
-            try {
-                double price = Double.parseDouble(itemPrice.getText().trim());
-                MenuItem item = new MenuItem(0, secSel.getSectionId(),
-                        itemTitle.getText().trim(), itemDesc.getText().trim(), price);
-                item.setAvailable(itemAvail.isSelected());
-                new Thread(() -> {
-                    try {
-                        menuDAO.insertItem(item);
-                        Platform.runLater(() -> {
-                            setOk(itemStatus, "Added: " + item.getTitle());
-                            itemTitle.clear(); itemDesc.clear(); itemPrice.clear();
-                            loadItemsAsync(secSel.getSectionId(), globalStatus);
-                        });
-                    } catch (SQLException ex) {
-                        Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
-                    }
-                }).start();
-            } catch (NumberFormatException nfe) {
-                setErr(itemStatus, "Invalid price.");
-            }
+            Double price = parsePrice(itemPrice.getText(), itemStatus);
+            if (price == null) return;
+            MenuItem item = new MenuItem(0, secSel.getSectionId(),
+                    itemTitle.getText().trim(), itemDesc.getText().trim(), price);
+            item.setAvailable(itemAvail.isSelected());
+            new Thread(() -> {
+                try {
+                    menuDAO.insertItem(item);
+                    Platform.runLater(() -> {
+                        setOk(itemStatus, "Added: " + item.getTitle());
+                        itemTitle.clear(); itemDesc.clear(); itemPrice.clear();
+                        loadItemsAsync(secSel.getSectionId(), globalStatus);
+                    });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         saveItemBtn.setOnAction(e -> {
@@ -732,26 +1028,25 @@ public class ManagerDashboard {
             if (itemTitle.getText().isBlank() || itemPrice.getText().isBlank()) {
                 setErr(itemStatus, "Title and price required."); return;
             }
-            try {
-                selItem.setTitle(itemTitle.getText().trim());
-                selItem.setDescription(itemDesc.getText().trim());
-                selItem.setPrice(Double.parseDouble(itemPrice.getText().trim()));
-                selItem.setAvailable(itemAvail.isSelected());
-                new Thread(() -> {
-                    try {
-                        menuDAO.updateItem(selItem);
-                        Platform.runLater(() -> {
-                            setOk(itemStatus, "Updated: " + selItem.getTitle());
-                            MenuSection secSel = sectionList.getSelectionModel().getSelectedItem();
-                            if (secSel != null) loadItemsAsync(secSel.getSectionId(), globalStatus);
-                        });
-                    } catch (SQLException ex) {
-                        Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
-                    }
-                }).start();
-            } catch (NumberFormatException nfe) {
-                setErr(itemStatus, "Invalid price.");
-            }
+            Double price = parsePrice(itemPrice.getText(), itemStatus);
+            if (price == null) return;
+            selItem.setTitle(itemTitle.getText().trim());
+            selItem.setDescription(itemDesc.getText().trim());
+            selItem.setPrice(price);
+            selItem.setAvailable(itemAvail.isSelected());
+            new Thread(() -> {
+                try {
+                    menuDAO.updateItem(selItem);
+                    Platform.runLater(() -> {
+                        setOk(itemStatus, "Updated: " + selItem.getTitle()
+                                + " (new price applies to new orders only)");
+                        MenuSection secSel = sectionList.getSelectionModel().getSelectedItem();
+                        if (secSel != null) loadItemsAsync(secSel.getSectionId(), globalStatus);
+                    });
+                } catch (SQLException ex) {
+                    Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
+                }
+            }).start();
         });
 
         delItemBtn.setOnAction(e -> {
@@ -759,10 +1054,27 @@ public class ManagerDashboard {
             if (selItem == null) { setErr(itemStatus, "Select an item."); return; }
             new Thread(() -> {
                 try {
-                    menuDAO.deleteItem(selItem.getItemId());
+                    boolean used = menuDAO.isItemUsed(selItem.getItemId());
                     Platform.runLater(() -> {
-                        items.remove(selItem);
-                        setOk(itemStatus, "Deleted: " + selItem.getTitle());
+                        if (used) {
+                            setErr(itemStatus, "\"" + selItem.getTitle() + "\" appears on past orders. "
+                                    + "Untick Available and save instead.");
+                            return;
+                        }
+                        confirm("Delete \"" + selItem.getTitle() + "\" from the menu?").ifPresent(bt -> {
+                            if (bt != ButtonType.OK) return;
+                            new Thread(() -> {
+                                try {
+                                    menuDAO.deleteItem(selItem.getItemId());
+                                    Platform.runLater(() -> {
+                                        items.remove(selItem);
+                                        setOk(itemStatus, "Deleted: " + selItem.getTitle());
+                                    });
+                                } catch (SQLException ex) {
+                                    Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
+                                }
+                            }).start();
+                        });
                     });
                 } catch (SQLException ex) {
                     Platform.runLater(() -> setErr(itemStatus, ex.getMessage()));
@@ -808,6 +1120,8 @@ public class ManagerDashboard {
         root.setStyle(DARK_BG);
 
         Label heading = label("Create Employee Account", 18, ACCENT, true);
+        Label note = label("Accounts created here are active immediately. Passwords need 8+ characters "
+                + "with a letter and a digit.", 12, "#a8a8b3", false);
 
         GridPane form = new GridPane(); form.setHgap(12); form.setVgap(10);
         ComboBox<Branch>   branchBox = new ComboBox<>(branches);
@@ -815,6 +1129,7 @@ public class ManagerDashboard {
         TextField   userField = new TextField();  userField.setPromptText("Username");
         PasswordField passField = new PasswordField(); passField.setPromptText("Password");
         TextField   nameField = new TextField();  nameField.setPromptText("Full name");
+        TextField   mailField = new TextField();  mailField.setPromptText("Email (optional)");
         ComboBox<UserRole> roleBox = new ComboBox<>();
         roleBox.getItems().addAll(UserRole.RECEPTIONIST, UserRole.WAITER,
                                   UserRole.CASHIER, UserRole.CHEF, UserRole.MANAGER);
@@ -824,27 +1139,46 @@ public class ManagerDashboard {
         formRow(form, 1, "Username:",  userField);
         formRow(form, 2, "Password:",  passField);
         formRow(form, 3, "Full Name:", nameField);
-        formRow(form, 4, "Role:",      roleBox);
+        formRow(form, 4, "Email:",     mailField);
+        formRow(form, 5, "Role:",      roleBox);
 
         Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
+        status.setWrapText(true);
         Button createBtn = styledBtn("Create Employee");
         createBtn.setOnAction(e -> {
             if (branchBox.getValue() == null || userField.getText().isBlank()
                     || passField.getText().isBlank() || roleBox.getValue() == null) {
-                setErr(status, "All fields are required."); return;
+                setErr(status, "Branch, username, password and role are required."); return;
             }
+            String username = userField.getText().trim();
+            String email    = mailField.getText().trim();
+            String problem = InputRules.checkUsername(username);
+            if (problem == null) problem = InputRules.checkPassword(passField.getText());
+            if (problem == null && !email.isEmpty()) problem = InputRules.checkEmail(email);
+            if (problem != null) { setErr(status, problem); return; }
+
             User u = new User();
-            u.setUsername(userField.getText().trim());
-            u.setPassword(passField.getText());
+            u.setUsername(username);
+            u.setPassword(passField.getText());     // hashed by UserDAO.insert
             u.setFullName(nameField.getText().trim());
+            u.setEmail(email.isEmpty() ? null : email);
             u.setRole(roleBox.getValue());
             u.setBranchId(branchBox.getValue().getBranchId());
             new Thread(() -> {
                 try {
+                    if (userDAO.existsByUsername(username)) {
+                        Platform.runLater(() -> setErr(status, "The username \"" + username + "\" is already taken."));
+                        return;
+                    }
+                    if (u.getEmail() != null && userDAO.existsByEmail(u.getEmail())) {
+                        Platform.runLater(() -> setErr(status, "Another account already uses this email."));
+                        return;
+                    }
                     userDAO.insert(u);
                     Platform.runLater(() -> {
                         setOk(status, "Created: " + u.getUsername() + " [" + u.getRole() + "]");
-                        userField.clear(); passField.clear(); nameField.clear();
+                        userField.clear(); passField.clear(); nameField.clear(); mailField.clear();
+                        loadWorkersAsync(null, workersStatus);
                     });
                 } catch (SQLException ex) {
                     Platform.runLater(() -> setErr(status, ex.getMessage()));
@@ -852,7 +1186,7 @@ public class ManagerDashboard {
             }).start();
         });
 
-        root.getChildren().addAll(heading, form, createBtn, status);
+        root.getChildren().addAll(heading, note, form, createBtn, status);
         tab.setContent(root);
         return tab;
     }
@@ -879,13 +1213,17 @@ public class ManagerDashboard {
             try {
                 Integer bid = branch != null ? branch.getBranchId() : null;
                 List<User> list = userDAO.findAll(bid);
+                int pending = userDAO.countPending();
                 Platform.runLater(() -> {
                     workers.setAll(list);
-                    status.setStyle("-fx-text-fill: #a8a8b3;");
-                    status.setText("Loaded " + list.size() + " worker(s).");
+                    showPending(pending);
+                    if (status != null) {
+                        status.setStyle("-fx-text-fill: #a8a8b3;");
+                        status.setText("Loaded " + list.size() + " worker(s).");
+                    }
                 });
             } catch (SQLException ex) {
-                Platform.runLater(() -> setErr(status, ex.getMessage()));
+                Platform.runLater(() -> { if (status != null) setErr(status, ex.getMessage()); });
             }
         }).start();
     }
@@ -948,7 +1286,24 @@ public class ManagerDashboard {
 
     // ══════════════ HELPERS ═══════════════════════════════════
 
-    @SuppressWarnings("unchecked")
+    private String branchName(Integer branchId) {
+        if (branchId == null) return "All branches";
+        return branches.stream().filter(b -> b.getBranchId() == branchId)
+                .map(Branch::getName).findFirst().orElse("#" + branchId);
+    }
+
+    /** Parses a positive price with at most two decimals; shows an error and returns null otherwise. */
+    private Double parsePrice(String text, Label status) {
+        try {
+            double price = Double.parseDouble(text.trim());
+            if (price <= 0 || price > 10_000) { setErr(status, "Price must be between 0.01 and 10000."); return null; }
+            return Math.round(price * 100.0) / 100.0;
+        } catch (NumberFormatException nfe) {
+            setErr(status, "Invalid price — use a number like 9.99.");
+            return null;
+        }
+    }
+
     private <S, T> TableColumn<S, T> col(String title, String prop, double w) {
         TableColumn<S, T> c = new TableColumn<>(title);
         c.setCellValueFactory(new PropertyValueFactory<>(prop));
@@ -997,6 +1352,7 @@ public class ManagerDashboard {
     private java.util.Optional<ButtonType> confirm(String message) {
         Alert a = new Alert(Alert.AlertType.CONFIRMATION, message, ButtonType.OK, ButtonType.CANCEL);
         a.setTitle("Confirm");
+        a.initOwner(stage);
         return a.showAndWait();
     }
 }

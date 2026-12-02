@@ -70,6 +70,19 @@ public class NotificationDAO {
         return list;
     }
 
+    /** Notifications created since the given time, newest first (for the receptionist's alert list). */
+    public List<Notification> findSince(java.time.LocalDateTime since) throws SQLException {
+        List<Notification> list = new ArrayList<>();
+        String sql = "SELECT * FROM notification WHERE created_at >= ? ORDER BY created_at DESC";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setTimestamp(1, Timestamp.valueOf(since));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) list.add(mapRow(rs));
+            }
+        }
+        return list;
+    }
+
     public void markSent(int notificationId) throws SQLException {
         String sql = "UPDATE notification SET is_sent = TRUE WHERE notification_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {

@@ -3,6 +3,7 @@ package com.restaurant.dao;
 import com.restaurant.model.User;
 import com.restaurant.model.enums.UserRole;
 import com.restaurant.util.DatabaseUtil;
+import com.restaurant.util.PasswordHasher;
 
 import java.sql.*;
 import java.util.ArrayList;
@@ -14,6 +15,9 @@ import java.util.Optional;
  *
  * <p><b>Single Responsibility (S):</b> this class handles <em>only</em>
  * persistence logic for {@link User} — no business rules, no UI.</p>
+ *
+ * <p>Passwords are always written as salted PBKDF2 hashes
+ * ({@link PasswordHasher}); plain text never reaches the database.</p>
  */
 public class UserDAO {
 
@@ -52,9 +56,10 @@ public class UserDAO {
     /** Returns all users, optionally filtered by branch. */
     public List<User> findAll(Integer branchId) throws SQLException {
         List<User> list = new ArrayList<>();
+        // Inactive accounts (new registrations waiting for approval) first
         String sql = (branchId != null)
-                ? "SELECT * FROM users WHERE branch_id = ? ORDER BY username"
-                : "SELECT * FROM users ORDER BY username";
+                ? "SELECT * FROM users WHERE branch_id = ? ORDER BY is_active, role, username"
+                : "SELECT * FROM users ORDER BY is_active, role, username";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             if (branchId != null) ps.setInt(1, branchId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -89,7 +94,7 @@ public class UserDAO {
         try (PreparedStatement ps = DatabaseUtil.getConnection()
                 .prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, user.getUsername());
-            // Password stored via a dedicated setter — no getter exists on User
+            // Hashed here so callers can never store plain text by accident
             ps.setString(2, getPasswordForInsert(user));
             ps.setString(3, user.getFullName());
             ps.setString(4, user.getEmail());
@@ -144,12 +149,72 @@ public class UserDAO {
         }
     }
 
+    /** Sets a new password (hashed before it is stored). */
     public void changePassword(int userId, String newPassword) throws SQLException {
         String sql = "UPDATE users SET password = ? WHERE user_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
-            ps.setString(1, newPassword);
+            ps.setString(1, PasswordHasher.hash(newPassword));
             ps.setInt(2, userId);
             ps.executeUpdate();
+        }
+    }
+
+    /**
+     * Replaces a legacy plain-text password with a hash after a successful login.
+     * Only updates the row if it still holds the old value (safe against races).
+     */
+    public void upgradePasswordHash(int userId, String plainPassword) throws SQLException {
+        String sql = "UPDATE users SET password = ? WHERE user_id = ? AND password = ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setString(1, PasswordHasher.hash(plainPassword));
+            ps.setInt(2, userId);
+            ps.setString(3, plainPassword);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Activates or deactivates an account (used to approve registrations). */
+    public void setActive(int userId, boolean active) throws SQLException {
+        String sql = "UPDATE users SET is_active = ? WHERE user_id = ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setBoolean(1, active);
+            ps.setInt(2, userId);
+            ps.executeUpdate();
+        }
+    }
+
+    // ── Uniqueness / counting helpers ───────────────────────
+
+    public boolean existsByUsername(String username) throws SQLException {
+        return count("SELECT COUNT(*) FROM users WHERE LOWER(username) = LOWER(?)", username) > 0;
+    }
+
+    public boolean existsByEmail(String email) throws SQLException {
+        return count("SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?)", email) > 0;
+    }
+
+    /** Accounts created through the Register window that a manager has not approved yet. */
+    public int countPending() throws SQLException {
+        return count("SELECT COUNT(*) FROM users WHERE is_active = FALSE", null);
+    }
+
+    /** Active managers other than the given user — used to stop the last manager locking everyone out. */
+    public int countOtherActiveManagers(int excludeUserId) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM users WHERE role = 'MANAGER' AND is_active = TRUE AND user_id <> ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, excludeUserId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
+    private int count(String sql, String param) throws SQLException {
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            if (param != null) ps.setString(1, param);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
         }
     }
 
@@ -177,9 +242,11 @@ public class UserDAO {
     }
 
     /**
-     * Accesses the password for INSERT via the persistence-only accessor.
+     * Returns the value to store for a new user: the password is hashed
+     * unless it already is a hash.
      */
     private String getPasswordForInsert(User user) {
-        return user.getPasswordForStorage();
+        String pwd = user.getPasswordForStorage();
+        return PasswordHasher.isHashed(pwd) ? pwd : PasswordHasher.hash(pwd);
     }
 }

@@ -5,6 +5,7 @@ import com.restaurant.model.enums.PaymentType;
 import com.restaurant.util.DatabaseUtil;
 
 import java.sql.*;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -24,6 +25,32 @@ public class PaymentDAO {
         String sql = "SELECT * FROM payment WHERE bill_id = ? ORDER BY created_at";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, billId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) list.add(mapRow(rs));
+            }
+        }
+        return list;
+    }
+
+    /**
+     * Payments taken in a branch between two instants (for the cashier's
+     * "today" list). Each payment's {@code billId} links back to its bill.
+     */
+    public List<Payment> findByBranchBetween(int branchId, LocalDateTime from, LocalDateTime to)
+            throws SQLException {
+        List<Payment> list = new ArrayList<>();
+        String sql = """
+                SELECT p.* FROM payment p
+                JOIN bill b ON p.bill_id = b.bill_id
+                JOIN `order` o ON b.order_id = o.order_id
+                JOIN restaurant_table t ON o.table_id = t.table_id
+                WHERE t.branch_id = ? AND p.created_at >= ? AND p.created_at < ?
+                ORDER BY p.created_at DESC
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, branchId);
+            ps.setTimestamp(2, Timestamp.valueOf(from));
+            ps.setTimestamp(3, Timestamp.valueOf(to));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) list.add(mapRow(rs));
             }
@@ -79,6 +106,7 @@ public class PaymentDAO {
                 if (keys.next()) {
                     int id = keys.getInt(1);
                     payment.setPaymentId(id);
+                    payment.setCreatedAt(LocalDateTime.now());
                     return id;
                 }
             }

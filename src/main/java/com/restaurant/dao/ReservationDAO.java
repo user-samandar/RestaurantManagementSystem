@@ -13,28 +13,38 @@ import java.util.List;
  * DAO for the {@code reservation} table.
  * Supports creation, cancellation, and time-based queries
  * used by both the Receptionist dashboard and the notification daemon.
+ *
+ * <p>Every query joins the customer and table so lists can show
+ * "Laylo Hasanova · Table T-05" instead of raw IDs.</p>
  */
 public class ReservationDAO {
 
+    private static final String SELECT = """
+            SELECT r.*, c.full_name AS customer_name, t.table_number
+            FROM reservation r
+            JOIN restaurant_table t ON r.table_id = t.table_id
+            LEFT JOIN customer c ON r.customer_id = c.customer_id
+            """;
+
+    /**
+     * Today's and upcoming reservations for a branch (cancelled and no-show
+     * ones are hidden), soonest first.
+     */
     public List<Reservation> findByBranch(int branchId) throws SQLException {
-        List<Reservation> list = new ArrayList<>();
-        String sql = """
-                SELECT r.* FROM reservation r
-                JOIN restaurant_table t ON r.table_id = t.table_id
+        String sql = SELECT + """
                 WHERE t.branch_id = ? AND r.status NOT IN ('CANCELED','ABANDONED')
-                ORDER BY r.time_of_reservation DESC
+                  AND r.time_of_reservation >= ?
+                ORDER BY r.time_of_reservation ASC
                 """;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, branchId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) list.add(mapRow(rs));
-            }
+            ps.setTimestamp(2, Timestamp.valueOf(LocalDateTime.now().toLocalDate().atStartOfDay()));
+            return list(ps);
         }
-        return list;
     }
 
     public Reservation findById(int reservationId) throws SQLException {
-        String sql = "SELECT * FROM reservation WHERE reservation_id = ?";
+        String sql = SELECT + " WHERE r.reservation_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, reservationId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -53,21 +63,61 @@ public class ReservationDAO {
      * @return list of confirmed reservations in the window
      */
     public List<Reservation> findUpcoming(LocalDateTime from, LocalDateTime to) throws SQLException {
-        List<Reservation> list = new ArrayList<>();
-        String sql = """
-                SELECT * FROM reservation
-                WHERE status = 'CONFIRMED'
-                  AND time_of_reservation BETWEEN ? AND ?
-                ORDER BY time_of_reservation ASC
+        String sql = SELECT + """
+                WHERE r.status = 'CONFIRMED'
+                  AND r.time_of_reservation BETWEEN ? AND ?
+                ORDER BY r.time_of_reservation ASC
                 """;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setTimestamp(1, Timestamp.valueOf(from));
             ps.setTimestamp(2, Timestamp.valueOf(to));
+            return list(ps);
+        }
+    }
+
+    /**
+     * True if the table already has a CONFIRMED or CHECKED_IN reservation
+     * less than {@code seatingHours} before or after {@code time}.
+     *
+     * @param excludeReservationId reservation to ignore (when editing), or 0
+     */
+    public boolean hasConflict(int tableId, LocalDateTime time, int seatingHours,
+                               int excludeReservationId) throws SQLException {
+        String sql = """
+                SELECT COUNT(*) FROM reservation
+                WHERE table_id = ? AND status IN ('CONFIRMED','CHECKED_IN')
+                  AND time_of_reservation > ? AND time_of_reservation < ?
+                  AND reservation_id <> ?
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, tableId);
+            ps.setTimestamp(2, Timestamp.valueOf(time.minusHours(seatingHours)));
+            ps.setTimestamp(3, Timestamp.valueOf(time.plusHours(seatingHours)));
+            ps.setInt(4, excludeReservationId);
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) list.add(mapRow(rs));
+                return rs.next() && rs.getInt(1) > 0;
             }
         }
-        return list;
+    }
+
+    /** True if another CONFIRMED reservation for the table falls inside the window. */
+    public boolean hasConfirmedBetween(int tableId, LocalDateTime from, LocalDateTime to,
+                                       int excludeReservationId) throws SQLException {
+        String sql = """
+                SELECT COUNT(*) FROM reservation
+                WHERE table_id = ? AND status = 'CONFIRMED'
+                  AND time_of_reservation BETWEEN ? AND ?
+                  AND reservation_id <> ?
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, tableId);
+            ps.setTimestamp(2, Timestamp.valueOf(from));
+            ps.setTimestamp(3, Timestamp.valueOf(to));
+            ps.setInt(4, excludeReservationId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
     }
 
     public int insert(Reservation reservation) throws SQLException {
@@ -112,9 +162,10 @@ public class ReservationDAO {
     }
 
     public void checkIn(int reservationId) throws SQLException {
-        String sql = "UPDATE reservation SET status = 'CHECKED_IN', checkin_time = NOW() WHERE reservation_id = ?";
+        String sql = "UPDATE reservation SET status = 'CHECKED_IN', checkin_time = ? WHERE reservation_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
-            ps.setInt(1, reservationId);
+            ps.setTimestamp(1, Timestamp.valueOf(LocalDateTime.now()));
+            ps.setInt(2, reservationId);
             ps.executeUpdate();
         }
     }
@@ -136,13 +187,9 @@ public class ReservationDAO {
         }
     }
 
-    /** Searches reservations by customer name or phone for a given branch. */
+    /** Searches reservations (past and future) by customer name or phone for a given branch. */
     public List<Reservation> searchByCustomer(String query, int branchId) throws SQLException {
-        List<Reservation> list = new ArrayList<>();
-        String sql = """
-                SELECT r.* FROM reservation r
-                JOIN restaurant_table t ON r.table_id = t.table_id
-                LEFT JOIN customer c ON r.customer_id = c.customer_id
+        String sql = SELECT + """
                 WHERE t.branch_id = ?
                   AND r.status NOT IN ('CANCELED','ABANDONED')
                   AND (c.full_name LIKE ? OR c.phone LIKE ?)
@@ -153,14 +200,37 @@ public class ReservationDAO {
             ps.setInt(1, branchId);
             ps.setString(2, pattern);
             ps.setString(3, pattern);
+            return list(ps);
+        }
+    }
+
+    /** Reservations booked for today in a branch (any status) — for the manager overview. */
+    public int countForDay(int branchId, java.time.LocalDate day) throws SQLException {
+        String sql = """
+                SELECT COUNT(*) FROM reservation r
+                JOIN restaurant_table t ON r.table_id = t.table_id
+                WHERE t.branch_id = ? AND r.status IN ('CONFIRMED','CHECKED_IN')
+                  AND r.time_of_reservation >= ? AND r.time_of_reservation < ?
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, branchId);
+            ps.setTimestamp(2, Timestamp.valueOf(day.atStartOfDay()));
+            ps.setTimestamp(3, Timestamp.valueOf(day.plusDays(1).atStartOfDay()));
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) list.add(mapRow(rs));
+                return rs.next() ? rs.getInt(1) : 0;
             }
         }
-        return list;
     }
 
     // ── Helpers ─────────────────────────────────────────────
+
+    private List<Reservation> list(PreparedStatement ps) throws SQLException {
+        List<Reservation> list = new ArrayList<>();
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) list.add(mapRow(rs));
+        }
+        return list;
+    }
 
     private void setNullableInt(PreparedStatement ps, int index, Integer value) throws SQLException {
         if (value != null) {
@@ -186,6 +256,9 @@ public class ReservationDAO {
         if (ci != null) r.setCheckinTime(ci.toLocalDateTime());
         Timestamp ca = rs.getTimestamp("created_at");
         if (ca != null) r.setCreatedAt(ca.toLocalDateTime());
+        String name = rs.getString("customer_name");
+        r.setCustomerName(name != null ? name : "Walk-in");
+        r.setTableNumber(rs.getString("table_number"));
         return r;
     }
 }

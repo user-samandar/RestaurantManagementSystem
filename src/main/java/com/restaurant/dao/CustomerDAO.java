@@ -82,10 +82,22 @@ public class CustomerDAO {
     }
 
     public void updateLastVisited(int customerId) throws SQLException {
-        String sql = "UPDATE customer SET last_visited = CURDATE() WHERE customer_id = ?";
+        String sql = "UPDATE customer SET last_visited = ? WHERE customer_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
-            ps.setInt(1, customerId);
+            ps.setDate(1, Date.valueOf(java.time.LocalDate.now()));
+            ps.setInt(2, customerId);
             ps.executeUpdate();
+        }
+    }
+
+    /** True if a customer with this phone number is already registered. */
+    public boolean existsByPhone(String phone) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM customer WHERE phone = ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setString(1, phone);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
         }
     }
 

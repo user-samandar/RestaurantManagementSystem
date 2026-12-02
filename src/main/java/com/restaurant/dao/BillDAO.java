@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * DAO for the {@code bill} table.
- * Used by the Waiter dashboard when generating the final bill for an order.
+ * The waiter creates the bill ("send bill to cashier"); the cashier pays it.
  */
 public class BillDAO {
 
@@ -24,9 +24,38 @@ public class BillDAO {
         return null;
     }
 
+    public Bill findById(int billId) throws SQLException {
+        return findById(billId, false);
+    }
+
+    /**
+     * Loads a bill; with {@code forUpdate} the row stays locked until the
+     * current transaction ends, so two cashiers cannot take the same payment.
+     */
+    public Bill findById(int billId, boolean forUpdate) throws SQLException {
+        String sql = """
+                SELECT b.*, rt.table_number
+                FROM bill b
+                JOIN `order` o  ON b.order_id  = o.order_id
+                JOIN restaurant_table rt ON o.table_id = rt.table_id
+                WHERE b.bill_id = ?
+                """ + (forUpdate ? " FOR UPDATE" : "");
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, billId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    Bill b = mapRow(rs);
+                    b.setTableNumber(rs.getString("table_number"));
+                    return b;
+                }
+            }
+        }
+        return null;
+    }
+
     /**
      * Creates a bill for an order.
-     * Amount is computed from the order total; tax rate is 10%; tip defaults to 0.
+     * The caller computes amount and tax (see {@code OrderService}); tip defaults to 0.
      */
     public int insert(Bill bill) throws SQLException {
         String sql = """
@@ -82,6 +111,26 @@ public class BillDAO {
             }
         }
         return list;
+    }
+
+    /** Re-prices an unpaid bill after the order changed. */
+    public void updateAmounts(int billId, double amount, double tax) throws SQLException {
+        String sql = "UPDATE bill SET amount = ?, tax = ? WHERE bill_id = ? AND is_paid = FALSE";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setDouble(1, amount);
+            ps.setDouble(2, tax);
+            ps.setInt(3, billId);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Removes an unpaid bill (used when an order is cancelled). */
+    public void deleteUnpaid(int billId) throws SQLException {
+        String sql = "DELETE FROM bill WHERE bill_id = ? AND is_paid = FALSE";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, billId);
+            ps.executeUpdate();
+        }
     }
 
     public void updateTip(int billId, double tip) throws SQLException {

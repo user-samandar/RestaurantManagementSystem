@@ -1,83 +1,85 @@
 package com.restaurant.controller;
 
-import com.restaurant.dao.BillDAO;
 import com.restaurant.dao.MenuDAO;
 import com.restaurant.dao.OrderDAO;
-import com.restaurant.dao.PaymentDAO;
 import com.restaurant.dao.TableDAO;
 import com.restaurant.model.Bill;
-import com.restaurant.model.CashPayment;
-import com.restaurant.model.CheckPayment;
-import com.restaurant.model.CreditCardPayment;
 import com.restaurant.model.Meal;
 import com.restaurant.model.MealItem;
 import com.restaurant.model.MenuItem;
 import com.restaurant.model.Order;
 import com.restaurant.model.RestaurantTable;
-import com.restaurant.model.TableSeat;
 import com.restaurant.model.User;
-import com.restaurant.model.enums.OrderStatus;
-import com.restaurant.model.enums.TableStatus;
-import javafx.application.Platform;
+import com.restaurant.service.OrderService;
+import javafx.animation.Timeline;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
-import javafx.scene.control.Accordion;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
-import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
 import javafx.scene.control.Spinner;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
-import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
-import javafx.scene.control.TextField;
-import javafx.scene.control.TitledPane;
-import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
-import javafx.scene.text.Font;
-import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
 
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * Waiter Dashboard — table layout, per-seat ordering and sending the bill.
+ *
+ * <p>Flow: pick a table → <b>Start / Resume Order</b> → choose a seat and add
+ * menu items → adjust quantities if needed → <b>Send Bill to Cashier</b>.
+ * Payments are taken by the cashier (see {@link CashierDashboard}); the
+ * kitchen's progress shows up in the "Ready to serve" list, which refreshes
+ * every 15 seconds.</p>
+ *
+ * <p>All rules (table holds, quantity limits, re-queuing extra food to the
+ * kitchen, keeping the bill in line) live in {@link OrderService}.</p>
+ */
 public class WaiterDashboard {
 
-    private final User       user;
-    private final TableDAO   tableDAO   = new TableDAO();
-    private final OrderDAO   orderDAO   = new OrderDAO();
-    private final MenuDAO    menuDAO    = new MenuDAO();
-    private final BillDAO    billDAO    = new BillDAO();
-    private final PaymentDAO paymentDAO = new PaymentDAO();
+    /** One row of the "Update Order" table: a line item and the seat it belongs to. */
+    private record OrderLine(int seatNumber, MealItem item) {}
+
+    private final User         user;
+    private final int          branchId;
+    private final OrderService orderService = new OrderService();
+    private final TableDAO     tableDAO     = new TableDAO();
+    private final OrderDAO     orderDAO     = new OrderDAO();
+    private final MenuDAO      menuDAO      = new MenuDAO();
 
     private final ObservableList<RestaurantTable> tables     = FXCollections.observableArrayList();
     private final ObservableList<MenuItem>        menuItems  = FXCollections.observableArrayList();
-    private final ObservableList<MealItem>        orderItems = FXCollections.observableArrayList();
+    private final ObservableList<OrderLine>       orderLines = FXCollections.observableArrayList();
     private final ObservableList<String>          orderLog   = FXCollections.observableArrayList();
+    private final ObservableList<Order>           readyOrders = FXCollections.observableArrayList();
+    private final ObservableList<Integer>         seatNumbers = FXCollections.observableArrayList();
 
     // Always read/written on the FX thread
-    private Order  activeOrder;
-    private Meal   activeMeal;
-    private double lastSubtotal = 0;
-    private double lastTax      = 0;
+    private Order activeOrder;
+    private Meal  activeMeal;
 
-    private final Stage stage = new Stage();
+    private final Stage    stage = new Stage();
+    private final TabPane  tabs  = new TabPane();
+    private final Label    activeLbl = Ui.label("No active order", 13, Ui.MUTED, false);
+    private final Label    previewLbl = Ui.label("Start an order to see the bill preview.", 14, Ui.TEXT, false);
+    private Timeline refresher;
 
-    // Shared bill summary labels (updated by Calculate Bill button)
-    private final Label subtotalLbl = lbl("Subtotal: $0.00",     14, "#4ade80", false);
-    private final Label taxLbl      = lbl("Tax (10%): $0.00",    13, "#a8a8b3", false);
-    private final Label grandLbl    = lbl("Grand Total: $0.00",  16, "#e94560", true);
-
-    private WaiterDashboard(User user) { this.user = user; }
+    private WaiterDashboard(User user) {
+        this.user = user;
+        this.branchId = user.getBranchId() != null ? user.getBranchId() : 1;
+    }
 
     public static void open(User user) { new WaiterDashboard(user).show(); }
 
@@ -86,35 +88,48 @@ public class WaiterDashboard {
         stage.setMinWidth(1060);
         stage.setMinHeight(700);
 
-        TabPane tabs = new TabPane();
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
-        tabs.setStyle("-fx-background-color: #1a1a2e;");
-        tabs.getTabs().addAll(buildTableTab(), buildOrderTab(), buildUpdateTab(), buildBillTab());
+        tabs.setStyle(Ui.DARK_BG);
+        Tab tablesTab = buildTableTab();
+        Tab itemsTab  = buildOrderTab();
+        Tab updateTab = buildUpdateTab();
+        Tab billTab   = buildBillTab();
+        tabs.getTabs().addAll(tablesTab, itemsTab, updateTab, billTab);
+        tabs.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
+            if (n == updateTab || n == billTab) refreshActiveOrder();
+        });
 
         BorderPane root = new BorderPane();
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
         root.setTop(buildTopBar());
         root.setCenter(tabs);
 
         stage.setScene(new Scene(root, 1100, 760));
+        stage.setOnHidden(e -> { if (refresher != null) refresher.stop(); });
         stage.show();
+
         loadTables();
         loadMenuItems();
+        loadReadyOrders();
+        refresher = Ui.every(15, () -> {
+            loadTables();
+            loadReadyOrders();
+            if (activeOrder != null) refreshActiveOrder();
+        });
     }
 
     // ── Top bar ──────────────────────────────────────────────────────────
 
     private HBox buildTopBar() {
-        HBox bar = new HBox(12);
+        HBox bar = new HBox(16);
         bar.setPadding(new Insets(10, 18, 10, 18));
         bar.setAlignment(Pos.CENTER_LEFT);
-        bar.setStyle("-fx-background-color: #16213e;");
-        Label userLbl = new Label("Waiter: " + user.getUsername());
-        userLbl.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 13;");
+        bar.setStyle(Ui.CARD_BG);
+        Label userLbl = Ui.label("Waiter: " + user.getDisplayName(), 13, Ui.MUTED, false);
         HBox spacer = new HBox(); HBox.setHgrow(spacer, Priority.ALWAYS);
-        Button logoutBtn = btn("Logout");
+        Button logoutBtn = Ui.button("Logout");
         logoutBtn.setOnAction(e -> { stage.close(); com.restaurant.Main.showLogin(); });
-        bar.getChildren().addAll(userLbl, spacer, logoutBtn);
+        bar.getChildren().addAll(userLbl, activeLbl, spacer, logoutBtn);
         return bar;
     }
 
@@ -122,61 +137,69 @@ public class WaiterDashboard {
 
     private Tab buildTableTab() {
         Tab tab = new Tab("Tables");
-        VBox root = new VBox(14);
-        root.setPadding(new Insets(18));
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        VBox left = new VBox(14);
+        left.setPadding(new Insets(18));
 
-        Label heading = lbl("Table Layout", 18, "#e94560", true);
+        Label heading = Ui.label("Table Layout", 18, Ui.ACCENT, true);
 
         TableView<RestaurantTable> tv = new TableView<>(tables);
-        tv.getColumns().addAll(
-                col("ID",       "tableId",            60),
-                col("Table #",  "tableNumber",        100),
-                col("Capacity", "maxCapacity",         90),
-                col("Location", "locationIdentifier", 200),
-                col("Status",   "status",             120));
-        tv.setPrefHeight(340);
+        tv.getColumns().add(Ui.col("Table #",  "tableNumber",        110));
+        tv.getColumns().add(Ui.col("Capacity", "maxCapacity",         90));
+        tv.getColumns().add(Ui.col("Location", "locationIdentifier", 200));
+        tv.getColumns().add(Ui.col("Status",   "status",             120));
+        tv.setPlaceholder(new Label("No tables in this branch yet."));
+        VBox.setVgrow(tv, Priority.ALWAYS);
 
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
-        Button startBtn   = btn("Start / Resume Order");
-        Button refreshBtn = btn("Refresh");
+        Label status = new Label(); status.setWrapText(true);
+        Button startBtn   = Ui.button("Start / Resume Order");
+        Button cancelBtn  = Ui.dangerButton("Cancel Empty Order");
+        Button refreshBtn = Ui.secondaryButton("Refresh");
 
         startBtn.setOnAction(e -> {
             RestaurantTable sel = tv.getSelectionModel().getSelectedItem();
-            if (sel == null) { status.setText("Select a table first."); return; }
-            int    tableId  = sel.getTableId();
-            String tableNum = sel.getTableNumber();
-            status.setText("Working…");
-            new Thread(() -> {
-                try {
-                    Order existing = orderDAO.findActiveOrderForTable(tableId);
-                    if (existing != null) {
-                        Platform.runLater(() -> {
-                            activeOrder = existing;
-                            status.setText("Resumed order #" + existing.getOrderId() + " – Table " + tableNum);
-                            refreshOrderLogAsync();
-                        });
-                    } else {
-                        Order newOrder = new Order(0, tableId, user.getUserId());
-                        orderDAO.insert(newOrder);
-                        tableDAO.updateStatus(tableId, TableStatus.OCCUPIED);
-                        Platform.runLater(() -> {
-                            activeOrder = newOrder;
-                            status.setText("Started order #" + newOrder.getOrderId() + " – Table " + tableNum);
-                            loadTables();
-                        });
-                    }
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> status.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            if (sel == null) { Ui.err(status, "Select a table first."); return; }
+            Ui.info(status, "Working…");
+            Ui.async(() -> orderService.startOrResume(sel.getTableId(), user.getUserId()), order -> {
+                setActiveOrder(order);
+                Ui.ok(status, "Order #" + order.getOrderId() + " is open for table " + order.getTableNumber()
+                        + ". Choose a seat in “Add Items”.");
+                loadTables();
+                tabs.getSelectionModel().select(1);
+            }, status);
         });
 
-        refreshBtn.setOnAction(e -> loadTables());
+        cancelBtn.setOnAction(e -> {
+            if (activeOrder == null) { Ui.err(status, "Start or resume the order you want to cancel."); return; }
+            int orderId = activeOrder.getOrderId();
+            Ui.async(() -> { orderService.cancelOrder(orderId); return null; }, v -> {
+                Ui.ok(status, "Order #" + orderId + " cancelled. The table is free again.");
+                setActiveOrder(null);
+                loadTables();
+            }, status);
+        });
 
-        HBox bar = new HBox(10, startBtn, refreshBtn, status);
+        refreshBtn.setOnAction(e -> { loadTables(); loadReadyOrders(); });
+
+        HBox bar = new HBox(10, startBtn, cancelBtn, refreshBtn);
         bar.setAlignment(Pos.CENTER_LEFT);
-        root.getChildren().addAll(heading, tv, bar);
+        left.getChildren().addAll(heading, tv, bar, status);
+        HBox.setHgrow(left, Priority.ALWAYS);
+
+        // Right: kitchen has finished these
+        VBox right = new VBox(10);
+        right.setPadding(new Insets(18));
+        right.setPrefWidth(330);
+        right.setStyle(Ui.CARD_BG);
+        ListView<Order> readyList = new ListView<>(readyOrders);
+        readyList.setPlaceholder(new Label("Nothing waiting."));
+        VBox.setVgrow(readyList, Priority.ALWAYS);
+        right.getChildren().addAll(
+                Ui.label("Ready to serve", 16, Ui.OK, true),
+                Ui.label("The kitchen marked these orders complete.\nServe them, then send the bill.", 12, Ui.MUTED, false),
+                readyList);
+
+        HBox root = new HBox(0, left, right);
+        root.setStyle(Ui.DARK_BG);
         tab.setContent(root);
         return tab;
     }
@@ -187,86 +210,63 @@ public class WaiterDashboard {
         Tab tab = new Tab("Add Items");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Add Meal Items to Seat", 18, "#e94560", true);
+        Label heading = Ui.label("Add Meal Items to a Seat", 18, Ui.ACCENT, true);
 
-        HBox seatRow = new HBox(10); seatRow.setAlignment(Pos.CENTER_LEFT);
-        Spinner<Integer> seatSpinner = new Spinner<>(1, 30, 1); seatSpinner.setPrefWidth(80);
-        Button selectSeatBtn = btn("Select Seat");
-        Label seatStatus = new Label(); seatStatus.setStyle("-fx-text-fill: #a8a8b3;");
-        seatRow.getChildren().addAll(lbl("Seat #:", 13, "#e0e0e0", false), seatSpinner,
-                selectSeatBtn, seatStatus);
+        ComboBox<Integer> seatBox = new ComboBox<>(seatNumbers);
+        seatBox.setPromptText("Seat");
+        seatBox.setPrefWidth(110);
+        Label seatStatus = Ui.label("Start an order on the Tables tab first.", 13, Ui.MUTED, false);
+        HBox seatRow = new HBox(10, Ui.label("Seat #:", 13, Ui.TEXT, false), seatBox, seatStatus);
+        seatRow.setAlignment(Pos.CENTER_LEFT);
 
-        Label menuHeading = lbl("Menu Items", 14, "#e0e0e0", true);
-        TableView<MenuItem> menuView = new TableView<>(menuItems);
-        menuView.getColumns().addAll(
-                col("ID",    "itemId", 60),
-                col("Name",  "title",  220),
-                col("Price", "price",  100));
-        menuView.setPrefHeight(210);
-
-        HBox addRow = new HBox(10); addRow.setAlignment(Pos.CENTER_LEFT);
-        Spinner<Integer> qtySpinner = new Spinner<>(1, 50, 1); qtySpinner.setPrefWidth(70);
-        Button addItemBtn = btn("Add to Meal");
-        Label addStatus = new Label(); addStatus.setStyle("-fx-text-fill: #4ade80;");
-        addRow.getChildren().addAll(lbl("Qty:", 13, "#e0e0e0", false), qtySpinner,
-                addItemBtn, addStatus);
-
-        Label logHeading = lbl("Current Order", 14, "#e0e0e0", true);
-        ListView<String> logView = new ListView<>(orderLog);
-        logView.setPrefHeight(130);
-
-        selectSeatBtn.setOnAction(e -> {
-            if (activeOrder == null) { seatStatus.setText("Start an order first (Tables tab)."); return; }
-            int seatNum = seatSpinner.getValue();
-            int tableId = activeOrder.getTableId();
+        seatBox.valueProperty().addListener((obs, o, seatNum) -> {
+            if (seatNum == null || activeOrder == null) return;
             int orderId = activeOrder.getOrderId();
-            seatStatus.setText("Finding seat…");
-            new Thread(() -> {
-                try {
-                    List<TableSeat> seats = tableDAO.findSeatsByTable(tableId);
-                    TableSeat seat = seats.stream()
-                            .filter(s -> s.getSeatNumber() == seatNum)
-                            .findFirst().orElse(null);
-                    if (seat == null) {
-                        Platform.runLater(() -> seatStatus.setText("Seat " + seatNum + " not found."));
-                        return;
-                    }
-                    Meal meal = orderDAO.getOrCreateMeal(orderId, seat.getId());
-                    Platform.runLater(() -> {
-                        activeMeal = meal;
-                        seatStatus.setText("Seat " + seatNum + " active (meal #" + meal.getMealId() + ")");
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> seatStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            Ui.info(seatStatus, "Opening seat " + seatNum + "…");
+            Ui.async(() -> orderService.openSeat(orderId, seatNum), meal -> {
+                activeMeal = meal;
+                Ui.ok(seatStatus, "Adding to seat " + seatNum + ".");
+            }, seatStatus);
         });
+
+        TableView<MenuItem> menuView = new TableView<>(menuItems);
+        menuView.getColumns().add(Ui.col("Dish", "title", 260));
+        menuView.getColumns().add(Ui.col("Description", "description", 300));
+        menuView.getColumns().add(Ui.moneyCol("Price", 90, MenuItem::getPrice));
+        menuView.setPlaceholder(new Label("The menu for this branch is empty."));
+        menuView.setPrefHeight(240);
+
+        Spinner<Integer> qtySpinner = new Spinner<>(1, OrderService.MAX_QTY, 1);
+        qtySpinner.setPrefWidth(80);
+        Button addItemBtn = Ui.button("Add to Seat");
+        Label addStatus = new Label();
+        HBox addRow = new HBox(10, Ui.label("Qty:", 13, Ui.TEXT, false), qtySpinner, addItemBtn, addStatus);
+        addRow.setAlignment(Pos.CENTER_LEFT);
+
+        ListView<String> logView = new ListView<>(orderLog);
+        logView.setPrefHeight(170);
+        VBox.setVgrow(logView, Priority.ALWAYS);
 
         addItemBtn.setOnAction(e -> {
-            if (activeMeal == null) { addStatus.setText("Select a seat first."); return; }
+            if (activeOrder == null) { Ui.err(addStatus, "Start an order first."); return; }
+            if (activeMeal == null)  { Ui.err(addStatus, "Choose a seat first."); return; }
             MenuItem sel = menuView.getSelectionModel().getSelectedItem();
-            if (sel == null) { addStatus.setText("Select a menu item."); return; }
-            int mealId = activeMeal.getMealId();
-            int itemId = sel.getItemId();
-            int qty    = qtySpinner.getValue();
-            String name = sel.getTitle();
-            new Thread(() -> {
-                try {
-                    MealItem mi = new MealItem(0, mealId, itemId, qty);
-                    orderDAO.insertMealItem(mi);
-                    Platform.runLater(() -> {
-                        addStatus.setText("Added: " + qty + "x " + name);
-                        refreshOrderLogAsync();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> addStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            if (sel == null) { Ui.err(addStatus, "Select a dish."); return; }
+            int orderId = activeOrder.getOrderId();
+            int mealId  = activeMeal.getMealId();
+            int qty     = qtySpinner.getValue();
+            Ui.async(() -> orderService.addItem(orderId, mealId, sel.getItemId(), qty), (Boolean billTakenBack) -> {
+                Ui.ok(addStatus, "Added " + qty + "× " + sel.getTitle() + " to seat " + activeMeal.getSeatNumber() + "."
+                        + (billTakenBack ? " The bill was taken back from the cashier — send it again when the guests are done." : ""));
+                qtySpinner.getValueFactory().setValue(1);
+                refreshActiveOrder();
+            }, addStatus);
         });
 
-        root.getChildren().addAll(heading, seatRow, menuHeading, menuView, addRow, logHeading, logView);
+        root.getChildren().addAll(heading, seatRow, Ui.label("Menu", 14, Ui.TEXT, true), menuView,
+                addRow, Ui.label("Current Order", 14, Ui.TEXT, true), logView);
         tab.setContent(root);
         return tab;
     }
@@ -277,366 +277,179 @@ public class WaiterDashboard {
         Tab tab = new Tab("Update Order");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Modify or Remove Items", 18, "#e94560", true);
+        Label heading = Ui.label("Modify or Remove Items", 18, Ui.ACCENT, true);
 
-        TableView<MealItem> itemsView = new TableView<>(orderItems);
-        itemsView.getColumns().addAll(
-                col("Item ID",    "mealItemId",    70),
-                col("Name",       "menuItemTitle", 220),
-                col("Price",      "menuItemPrice",  90),
-                col("Qty",        "quantity",       60),
-                col("Line Total", "lineTotal",      100));
-        itemsView.setPrefHeight(280);
+        TableView<OrderLine> itemsView = new TableView<>(orderLines);
+        itemsView.getColumns().add(Ui.computed("Seat", 60, (OrderLine l) -> l.seatNumber()));
+        itemsView.getColumns().add(Ui.computed("Dish", 240, (OrderLine l) -> l.item().getMenuItemTitle()));
+        itemsView.getColumns().add(Ui.moneyCol("Price", 90, (OrderLine l) -> l.item().getMenuItemPrice()));
+        itemsView.getColumns().add(Ui.computed("Qty", 60, (OrderLine l) -> l.item().getQuantity()));
+        itemsView.getColumns().add(Ui.moneyCol("Line Total", 110, (OrderLine l) -> l.item().getLineTotal()));
+        itemsView.setPlaceholder(new Label("No items on the active order."));
+        itemsView.setPrefHeight(300);
+        VBox.setVgrow(itemsView, Priority.ALWAYS);
 
-        Label editStatus = new Label(); editStatus.setStyle("-fx-text-fill: #4ade80;");
-        Button refreshBtn = btn("Refresh Items");
-        refreshBtn.setOnAction(e -> {
-            if (activeOrder == null) { editStatus.setText("No active order."); return; }
-            loadCurrentOrderItemsAsync(editStatus);
+        Label editStatus = new Label();
+        Spinner<Integer> qtySpinner = new Spinner<>(1, OrderService.MAX_QTY, 1);
+        qtySpinner.setPrefWidth(80);
+        itemsView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
+            if (n != null) qtySpinner.getValueFactory().setValue(n.item().getQuantity());
         });
 
-        HBox editRow = new HBox(10); editRow.setAlignment(Pos.CENTER_LEFT);
-        Spinner<Integer> qtySpinner = new Spinner<>(1, 50, 1); qtySpinner.setPrefWidth(70);
-        Button updateQtyBtn = btn("Update Qty");
-        Button removeBtn    = btn("Remove Item");
-        editRow.getChildren().addAll(lbl("New Qty:", 13, "#e0e0e0", false), qtySpinner,
-                updateQtyBtn, removeBtn, editStatus);
+        Button updateQtyBtn = Ui.button("Update Qty");
+        Button removeBtn    = Ui.dangerButton("Remove Item");
+        Button refreshBtn   = Ui.secondaryButton("Refresh");
+        HBox editRow = new HBox(10, Ui.label("New Qty:", 13, Ui.TEXT, false), qtySpinner,
+                updateQtyBtn, removeBtn, refreshBtn, editStatus);
+        editRow.setAlignment(Pos.CENTER_LEFT);
 
         updateQtyBtn.setOnAction(e -> {
-            MealItem sel = itemsView.getSelectionModel().getSelectedItem();
-            if (sel == null) { editStatus.setText("Select an item."); return; }
-            int mealItemId = sel.getMealItemId();
-            int newQty     = qtySpinner.getValue();
-            new Thread(() -> {
-                try {
-                    orderDAO.updateMealItemQuantity(mealItemId, newQty);
-                    Platform.runLater(() -> {
-                        sel.setQuantity(newQty);
-                        itemsView.refresh();
-                        editStatus.setText("Qty updated to " + newQty + ".");
-                        refreshOrderLogAsync();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> editStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            OrderLine sel = itemsView.getSelectionModel().getSelectedItem();
+            if (activeOrder == null || sel == null) { Ui.err(editStatus, "Select an item."); return; }
+            int orderId = activeOrder.getOrderId();
+            int newQty  = qtySpinner.getValue();
+            Ui.async(() -> orderService.updateQuantity(orderId, sel.item().getMealItemId(), newQty),
+                    (Boolean billTakenBack) -> {
+                        Ui.ok(editStatus, "Quantity updated to " + newQty + "."
+                                + (billTakenBack ? " The bill was taken back — send it again when the guests are done." : ""));
+                        refreshActiveOrder();
+                    },
+                    editStatus);
         });
 
         removeBtn.setOnAction(e -> {
-            MealItem sel = itemsView.getSelectionModel().getSelectedItem();
-            if (sel == null) { editStatus.setText("Select an item."); return; }
-            int mealItemId = sel.getMealItemId();
-            new Thread(() -> {
-                try {
-                    orderDAO.deleteMealItem(mealItemId);
-                    Platform.runLater(() -> {
-                        orderItems.remove(sel);
-                        editStatus.setText("Item removed.");
-                        refreshOrderLogAsync();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> editStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            OrderLine sel = itemsView.getSelectionModel().getSelectedItem();
+            if (activeOrder == null || sel == null) { Ui.err(editStatus, "Select an item."); return; }
+            int orderId = activeOrder.getOrderId();
+            Ui.async(() -> { orderService.removeItem(orderId, sel.item().getMealItemId()); return null; },
+                    v -> { Ui.ok(editStatus, "Removed " + sel.item().getMenuItemTitle() + "."); refreshActiveOrder(); },
+                    editStatus);
         });
 
-        root.getChildren().addAll(heading, refreshBtn, itemsView, editRow);
+        refreshBtn.setOnAction(e -> refreshActiveOrder());
+
+        root.getChildren().addAll(heading, itemsView, editRow);
         tab.setContent(root);
         return tab;
     }
 
-    // ── Tab 4: Bill & Payment ────────────────────────────────────────────
+    // ── Tab 4: Bill ──────────────────────────────────────────────────────
 
     private Tab buildBillTab() {
-        Tab tab = new Tab("Bill & Payment");
+        Tab tab = new Tab("Bill");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Generate Bill & Process Payment", 18, "#e94560", true);
+        Label heading = Ui.label("Send the Bill to the Cashier", 18, Ui.ACCENT, true);
+        Label note = Ui.label("Send the bill once the food is served. The cashier takes the payment (cash, card or check) "
+                + "and adds any tip. If the guests order more afterwards, the bill comes back to you until you send it again.",
+                12, Ui.MUTED, false);
+        note.setWrapText(true);
 
-        Button calcBtn = btn("Calculate Bill");
-        calcBtn.setOnAction(e -> {
-            if (activeOrder == null) { grandLbl.setText("No active order."); return; }
+        Label result = new Label(); result.setWrapText(true);
+        Button sendBtn = Ui.button("Send Bill to Cashier");
+        sendBtn.setOnAction(e -> {
+            if (activeOrder == null) { Ui.err(result, "No active order."); return; }
             int orderId = activeOrder.getOrderId();
-            new Thread(() -> {
-                try {
-                    Order refreshed = orderDAO.findById(orderId);
-                    if (refreshed == null) return;
-                    double sub = refreshed.calculateTotal();
-                    double tax = sub * 0.10;
-                    Platform.runLater(() -> {
-                        lastSubtotal = sub;
-                        lastTax      = tax;
-                        subtotalLbl.setText(String.format("Subtotal: $%.2f", sub));
-                        taxLbl.setText(String.format("Tax (10%%): $%.2f", tax));
-                        grandLbl.setText(String.format("Grand Total: $%.2f", sub + tax));
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> grandLbl.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            Ui.async(() -> orderService.requestBill(orderId), (Bill bill) -> {
+                Ui.ok(result, String.format(
+                        "Bill #%d for table %s sent to the cashier — total %s (incl. 10%% tax).",
+                        bill.getBillId(), bill.getTableNumber(), Ui.money(bill.getAmount() + bill.getTax())));
+                loadReadyOrders();
+            }, result);
         });
 
-        HBox tipRow = new HBox(10); tipRow.setAlignment(Pos.CENTER_LEFT);
-        TextField tipField = new TextField("0.00"); tipField.setPrefWidth(90);
-        tipField.textProperty().addListener((obs, old, nv) -> {
-            try {
-                double tip = nv.trim().isEmpty() ? 0.0 : Double.parseDouble(nv.trim());
-                if (tip < 0) return;
-                grandLbl.setText(String.format("Grand Total: $%.2f", lastSubtotal + lastTax + tip));
-            } catch (NumberFormatException ignored) {}
-        });
-        tipRow.getChildren().addAll(lbl("Tip ($):", 13, "#e0e0e0", false), tipField);
-
-        Separator sep = new Separator();
-        Label payHeading = lbl("Payment Method", 15, "#e0e0e0", true);
-
-        TitledPane cashPane  = new TitledPane("Cash",        buildCashForm(tipField));
-        TitledPane ccPane    = new TitledPane("Credit Card", buildCCForm(tipField));
-        TitledPane checkPane = new TitledPane("Check",       buildCheckForm(tipField));
-        Accordion accordion  = new Accordion(cashPane, ccPane, checkPane);
-        accordion.setExpandedPane(cashPane);
-
-        root.getChildren().addAll(heading, calcBtn, subtotalLbl, taxLbl, tipRow, grandLbl,
-                sep, payHeading, accordion);
-        tab.setContent(new ScrollPane(root));
+        root.getChildren().addAll(heading, note, new Separator(), previewLbl, sendBtn, result);
+        tab.setContent(root);
         return tab;
     }
 
-    // ── Payment forms ────────────────────────────────────────────────────
+    // ── Active order handling ────────────────────────────────────────────
 
-    private VBox buildCashForm(TextField tipField) {
-        VBox box = new VBox(10); box.setPadding(new Insets(10));
-        TextField tenderedField = new TextField(); tenderedField.setPromptText("Cash tendered");
-        Label result = new Label(); result.setStyle("-fx-text-fill: #4ade80;");
-        Button payBtn = btn("Pay Cash");
-        payBtn.setOnAction(e -> {
-            if (activeOrder == null) { result.setText("No active order."); return; }
-            double tendered, tip;
-            try {
-                tendered = Double.parseDouble(tenderedField.getText().trim());
-                tip      = parseTip(tipField);
-            } catch (NumberFormatException ex) { result.setText("Invalid amount."); return; }
-            int    orderId  = activeOrder.getOrderId();
-            int    tableId  = activeOrder.getTableId();
-            double finalTip = tip;
-            double finalTendered = tendered;
-            result.setText("Processing…");
-            new Thread(() -> {
-                try {
-                    Bill bill = getOrCreateBill(orderId, finalTip);
-                    if (finalTendered < bill.getTotal()) {
-                        double needed = bill.getTotal();
-                        Platform.runLater(() -> result.setText(
-                                String.format("Insufficient — total is $%.2f", needed)));
-                        return;
-                    }
-                    CashPayment pay = new CashPayment(0, bill.getBillId(), bill.getTotal(), finalTendered);
-                    paymentDAO.insert(pay);
-                    billDAO.markPaid(bill.getBillId());
-                    closeOrder(orderId, tableId);
-                    Platform.runLater(() ->
-                            result.setText(String.format("Paid. Change: $%.2f", pay.getChange())));
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> result.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
-        });
-        box.getChildren().addAll(tenderedField, payBtn, result);
-        return box;
+    /** Makes {@code order} the active one (or clears it) and refreshes everything that shows it. */
+    private void setActiveOrder(Order order) {
+        boolean sameOrder = order != null && activeOrder != null && activeOrder.getOrderId() == order.getOrderId();
+        activeOrder = order;
+        if (!sameOrder) {
+            activeMeal = null;
+            seatNumbers.clear();
+        }
+        if (order == null) {
+            Ui.info(activeLbl, "No active order");
+            orderLog.clear();
+            orderLines.clear();
+            previewLbl.setText("Start an order to see the bill preview.");
+            return;
+        }
+        Ui.ok(activeLbl, "Active: table " + order.getTableNumber() + " · order #" + order.getOrderId()
+                + " · kitchen: " + order.getStatus());
+        showOrder(order);
+        if (!sameOrder) {
+            int tableId = order.getTableId();
+            Ui.async(() -> tableDAO.findSeatsByTable(tableId), seats -> {
+                List<Integer> nums = new ArrayList<>();
+                seats.forEach(s -> nums.add(s.getSeatNumber()));
+                seatNumbers.setAll(nums);
+            }, activeLbl);
+        }
     }
 
-    private VBox buildCCForm(TextField tipField) {
-        VBox box = new VBox(10); box.setPadding(new Insets(10));
-        TextField nameField = new TextField(); nameField.setPromptText("Name on card");
-        TextField last4     = new TextField(); last4.setPromptText("Last 4 digits");
-        Label result = new Label(); result.setStyle("-fx-text-fill: #4ade80;");
-        Button payBtn = btn("Charge Card");
-        payBtn.setOnAction(e -> {
-            if (activeOrder == null) { result.setText("No active order."); return; }
-            double tip;
-            try { tip = parseTip(tipField); } catch (NumberFormatException ex) { result.setText("Invalid tip."); return; }
-            int    orderId = activeOrder.getOrderId();
-            int    tableId = activeOrder.getTableId();
-            String name    = nameField.getText().trim();
-            String last    = last4.getText().trim();
-            double finalTip = tip;
-            result.setText("Processing…");
-            new Thread(() -> {
-                try {
-                    Bill bill = getOrCreateBill(orderId, finalTip);
-                    CreditCardPayment pay = new CreditCardPayment(0, bill.getBillId(), bill.getTotal(), name, last);
-                    paymentDAO.insert(pay);
-                    billDAO.markPaid(bill.getBillId());
-                    closeOrder(orderId, tableId);
-                    Platform.runLater(() -> result.setText("Card charged. " + pay.getPaymentDetail()));
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> result.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
-        });
-        box.getChildren().addAll(nameField, last4, payBtn, result);
-        return box;
+    /** Re-reads the active order; clears it once it has been paid or cancelled. */
+    private void refreshActiveOrder() {
+        if (activeOrder == null) return;
+        int tableId = activeOrder.getTableId();
+        int orderId = activeOrder.getOrderId();
+        Ui.async(() -> orderDAO.findOpenOrderForTable(tableId), open -> {
+            if (open == null || open.getOrderId() != orderId) {
+                setActiveOrder(null);
+                Ui.ok(activeLbl, "Order #" + orderId + " has been closed (paid or cancelled).");
+                loadTables();
+            } else {
+                setActiveOrder(open);
+            }
+        }, activeLbl);
     }
 
-    private VBox buildCheckForm(TextField tipField) {
-        VBox box = new VBox(10); box.setPadding(new Insets(10));
-        TextField bankField = new TextField(); bankField.setPromptText("Bank name");
-        TextField checkNum  = new TextField(); checkNum.setPromptText("Check number");
-        Label result = new Label(); result.setStyle("-fx-text-fill: #4ade80;");
-        Button payBtn = btn("Accept Check");
-        payBtn.setOnAction(e -> {
-            if (activeOrder == null) { result.setText("No active order."); return; }
-            double tip;
-            try { tip = parseTip(tipField); } catch (NumberFormatException ex) { result.setText("Invalid tip."); return; }
-            int    orderId = activeOrder.getOrderId();
-            int    tableId = activeOrder.getTableId();
-            String bank    = bankField.getText().trim();
-            String check   = checkNum.getText().trim();
-            double finalTip = tip;
-            result.setText("Processing…");
-            new Thread(() -> {
-                try {
-                    Bill bill = getOrCreateBill(orderId, finalTip);
-                    CheckPayment pay = new CheckPayment(0, bill.getBillId(), bill.getTotal(), bank, check);
-                    paymentDAO.insert(pay);
-                    billDAO.markPaid(bill.getBillId());
-                    closeOrder(orderId, tableId);
-                    Platform.runLater(() -> result.setText("Check accepted. " + pay.getPaymentDetail()));
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> result.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
-        });
-        box.getChildren().addAll(bankField, checkNum, payBtn, result);
-        return box;
+    /** Fills the order log, the Update Order table and the bill preview. */
+    private void showOrder(Order o) {
+        List<String> lines = new ArrayList<>();
+        List<OrderLine> rows = new ArrayList<>();
+        lines.add("Order #" + o.getOrderId() + " · table " + o.getTableNumber() + " · kitchen: " + o.getStatus());
+        for (Meal meal : o.getMeals()) {
+            if (meal.getItems().isEmpty()) continue;
+            lines.add("  Seat " + meal.getSeatNumber() + ":");
+            for (MealItem item : meal.getItems()) {
+                lines.add(String.format("    %d× %s — %s", item.getQuantity(), item.getMenuItemTitle(),
+                        Ui.money(item.getLineTotal())));
+                rows.add(new OrderLine(meal.getSeatNumber(), item));
+            }
+        }
+        double sub = OrderService.round2(o.calculateTotal());
+        double tax = OrderService.taxFor(sub);
+        lines.add("  Subtotal: " + Ui.money(sub));
+        orderLog.setAll(lines);
+        orderLines.setAll(rows);
+        previewLbl.setText(String.format("Subtotal %s   +   Tax (10%%) %s   =   Total %s",
+                Ui.money(sub), Ui.money(tax), Ui.money(sub + tax)));
     }
 
-    // ── Async helpers ─────────────────────────────────────────────────────
+    // ── Loaders ──────────────────────────────────────────────────────────
 
     private void loadTables() {
-        int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-        new Thread(() -> {
-            try {
-                List<RestaurantTable> list = tableDAO.findByBranch(branchId);
-                Platform.runLater(() -> tables.setAll(list));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("loadTables: " + e.getMessage()));
-            }
-        }).start();
+        Ui.async(() -> tableDAO.findByBranch(branchId), tables::setAll,
+                e -> System.err.println("loadTables: " + Ui.messageOf(e)));
     }
 
     private void loadMenuItems() {
-        int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-        new Thread(() -> {
-            try {
-                List<MenuItem> list = menuDAO.findAllItemsByBranch(branchId);
-                Platform.runLater(() -> menuItems.setAll(list));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("loadMenuItems: " + e.getMessage()));
-            }
-        }).start();
+        Ui.async(() -> menuDAO.findAllItemsByBranch(branchId), menuItems::setAll,
+                e -> System.err.println("loadMenuItems: " + Ui.messageOf(e)));
     }
 
-    private void refreshOrderLogAsync() {
-        if (activeOrder == null) return;
-        int orderId = activeOrder.getOrderId();
-        new Thread(() -> {
-            try {
-                Order o = orderDAO.findById(orderId);
-                if (o == null) return;
-                List<String> lines = new ArrayList<>();
-                lines.add("=== Order #" + o.getOrderId() + " ===");
-                for (Meal meal : o.getMeals()) {
-                    lines.add("  Seat " + meal.getSeatId() + ":");
-                    for (MealItem item : meal.getItems()) lines.add("    " + item);
-                }
-                lines.add(String.format("  — Subtotal: $%.2f", o.calculateTotal()));
-                Platform.runLater(() -> orderLog.setAll(lines));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("refreshLog: " + e.getMessage()));
-            }
-        }).start();
-    }
-
-    private void loadCurrentOrderItemsAsync(Label statusLbl) {
-        int orderId = activeOrder.getOrderId();
-        new Thread(() -> {
-            try {
-                Order o = orderDAO.findById(orderId);
-                List<MealItem> all = new ArrayList<>();
-                if (o != null) for (Meal m : o.getMeals()) all.addAll(m.getItems());
-                Platform.runLater(() -> {
-                    orderItems.setAll(all);
-                    statusLbl.setText("Loaded " + all.size() + " item(s).");
-                });
-            } catch (SQLException e) {
-                Platform.runLater(() -> statusLbl.setText("Error: " + e.getMessage()));
-            }
-        }).start();
-    }
-
-    /** Called from a background thread. */
-    private Bill getOrCreateBill(int orderId, double tip) throws SQLException {
-        Bill existing = billDAO.findByOrderId(orderId);
-        if (existing != null) {
-            if (tip != existing.getTip()) billDAO.updateTip(existing.getBillId(), tip);
-            existing.setTip(tip);
-            return existing;
-        }
-        Order o   = orderDAO.findById(orderId);
-        double sub = o != null ? o.calculateTotal() : 0;
-        Bill bill  = new Bill(0, orderId, sub, sub * 0.10, tip);
-        billDAO.insert(bill);
-        return bill;
-    }
-
-    /** Called from a background thread. Clears activeOrder on the FX thread. */
-    private void closeOrder(int orderId, int tableId) throws SQLException {
-        orderDAO.updateStatus(orderId, OrderStatus.COMPLETE);
-        tableDAO.updateStatus(tableId, TableStatus.FREE);
-        Platform.runLater(() -> {
-            activeOrder = null;
-            activeMeal  = null;
-            orderLog.clear();
-            orderItems.clear();
-            subtotalLbl.setText("Subtotal: $0.00");
-            taxLbl.setText("Tax (10%): $0.00");
-            grandLbl.setText("Grand Total: $0.00");
-            loadTables();
-        });
-    }
-
-    private double parseTip(TextField f) {
-        String t = f.getText().trim();
-        if (t.isEmpty()) return 0.0;
-        double v = Double.parseDouble(t);
-        if (v < 0) throw new NumberFormatException("Tip cannot be negative");
-        return v;
-    }
-
-    @SuppressWarnings("unchecked")
-    private <S, T> TableColumn<S, T> col(String title, String prop, double w) {
-        TableColumn<S, T> c = new TableColumn<>(title);
-        c.setCellValueFactory(new PropertyValueFactory<>(prop));
-        c.setPrefWidth(w);
-        return c;
-    }
-
-    private Label lbl(String text, int size, String color, boolean bold) {
-        Label l = new Label(text);
-        l.setFont(bold ? Font.font("System", FontWeight.BOLD, size) : Font.font("System", size));
-        l.setStyle("-fx-text-fill: " + color + ";");
-        return l;
-    }
-
-    private Button btn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: #e94560; -fx-text-fill: white; "
-                + "-fx-font-weight: bold; -fx-cursor: hand;");
-        return b;
+    private void loadReadyOrders() {
+        Ui.async(() -> orderDAO.findReadyByBranch(branchId), readyOrders::setAll,
+                e -> System.err.println("loadReadyOrders: " + Ui.messageOf(e)));
     }
 }

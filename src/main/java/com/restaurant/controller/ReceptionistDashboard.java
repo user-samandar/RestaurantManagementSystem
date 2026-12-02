@@ -1,15 +1,16 @@
 package com.restaurant.controller;
 
 import com.restaurant.dao.CustomerDAO;
+import com.restaurant.dao.NotificationDAO;
 import com.restaurant.dao.ReservationDAO;
-import com.restaurant.dao.TableDAO;
 import com.restaurant.model.Customer;
+import com.restaurant.model.Notification;
 import com.restaurant.model.Reservation;
 import com.restaurant.model.RestaurantTable;
 import com.restaurant.model.User;
-import com.restaurant.model.enums.ReservationStatus;
-import com.restaurant.model.enums.TableStatus;
 import com.restaurant.service.ReservationNotificationService;
+import com.restaurant.service.ReservationService;
+import com.restaurant.util.InputRules;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -19,49 +20,64 @@ import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
-import javafx.scene.layout.GridPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
-import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Separator;
 import javafx.scene.control.Spinner;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
-import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
-import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
-import javafx.scene.text.Font;
-import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
 
-import java.sql.SQLException;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
+/**
+ * Receptionist Dashboard — availability, reservations, customers and alerts.
+ *
+ * <ul>
+ *   <li><b>Search &amp; Reserve</b>: free tables for a party size, either right
+ *       now (walk-in — the party can be seated at once) or at a date and time;
+ *       book a table for a registered customer. Conflicts, capacity and past
+ *       times are checked by {@link ReservationService}.</li>
+ *   <li><b>Reservations</b>: today's and upcoming bookings with check-in,
+ *       cancel, no-show and edit.</li>
+ *   <li><b>Customers</b>: register and look up guests.</li>
+ *   <li><b>Notifications</b>: reminders from the background daemon thread,
+ *       30 minutes before each booking.</li>
+ * </ul>
+ */
 public class ReceptionistDashboard {
 
-    private static final String DARK_BG = "-fx-background-color: #1a1a2e;";
-
     private final User user;
+    private final int  branchId;
     private final ReservationNotificationService notificationService;
-    private final TableDAO       tableDAO       = new TableDAO();
-    private final ReservationDAO reservationDAO = new ReservationDAO();
-    private final CustomerDAO    customerDAO    = new CustomerDAO();
+    private final ReservationService reservationService = new ReservationService();
+    private final ReservationDAO     reservationDAO     = new ReservationDAO();
+    private final CustomerDAO        customerDAO        = new CustomerDAO();
+    private final NotificationDAO    notificationDAO    = new NotificationDAO();
 
     private final ObservableList<RestaurantTable> availableTables = FXCollections.observableArrayList();
     private final ObservableList<Reservation>     reservations    = FXCollections.observableArrayList();
     private final ObservableList<Customer>        customers       = FXCollections.observableArrayList();
-    private final ListView<String>                notifList       = new ListView<>();
+    private final ObservableList<String>          alerts          = FXCollections.observableArrayList();
 
     private final Stage stage = new Stage();
+    private Consumer<Notification> alertListener;
 
     private ReceptionistDashboard(User user, ReservationNotificationService svc) {
         this.user = user;
+        this.branchId = user.getBranchId() != null ? user.getBranchId() : 1;
         this.notificationService = svc;
     }
 
@@ -71,26 +87,29 @@ public class ReceptionistDashboard {
 
     private void show() {
         stage.setTitle("Receptionist Dashboard — " + user.getUsername());
-        stage.setMinWidth(1000);
-        stage.setMinHeight(660);
+        stage.setMinWidth(1040);
+        stage.setMinHeight(680);
 
-        notificationService.addListener(notif ->
-                Platform.runLater(() -> notifList.getItems().add(0, "[ALERT] " + notif.getContent())));
+        alertListener = notif -> Platform.runLater(() ->
+                alerts.add(0, timeNow() + "  " + notif.getContent()));
+        notificationService.addListener(alertListener);
+        stage.setOnHidden(e -> notificationService.removeListener(alertListener));
 
         TabPane tabs = new TabPane();
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
-        tabs.setStyle(DARK_BG);
+        tabs.setStyle(Ui.DARK_BG);
         tabs.getTabs().addAll(buildSearchTab(), buildReservationTab(), buildCustomerTab(), buildNotifTab());
 
         BorderPane root = new BorderPane();
-        root.setStyle(DARK_BG);
+        root.setStyle(Ui.DARK_BG);
         root.setTop(buildTopBar());
         root.setCenter(tabs);
 
-        stage.setScene(new Scene(root, 1040, 720));
+        stage.setScene(new Scene(root, 1080, 740));
         stage.show();
         loadReservations();
         loadCustomers();
+        loadTodaysAlerts();
     }
 
     // ── Top bar ──────────────────────────────────────────────────────────
@@ -99,11 +118,10 @@ public class ReceptionistDashboard {
         HBox bar = new HBox(12);
         bar.setPadding(new Insets(10, 18, 10, 18));
         bar.setAlignment(Pos.CENTER_LEFT);
-        bar.setStyle("-fx-background-color: #16213e;");
-        Label userLbl = new Label("Receptionist: " + user.getUsername());
-        userLbl.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 13;");
+        bar.setStyle(Ui.CARD_BG);
+        Label userLbl = Ui.label("Receptionist: " + user.getDisplayName(), 13, Ui.MUTED, false);
         HBox spacer = new HBox(); HBox.setHgrow(spacer, Priority.ALWAYS);
-        Button logoutBtn = btn("Logout");
+        Button logoutBtn = Ui.button("Logout");
         logoutBtn.setOnAction(e -> { stage.close(); com.restaurant.Main.showLogin(); });
         bar.getChildren().addAll(userLbl, spacer, logoutBtn);
         return bar;
@@ -115,130 +133,112 @@ public class ReceptionistDashboard {
         Tab tab = new Tab("Search & Reserve");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle(DARK_BG);
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Find Available Tables", 18, "#e94560", true);
+        Label heading = Ui.label("Find Available Tables", 18, Ui.ACCENT, true);
+        Label explain = Ui.label("Leave the date empty to find tables for a walk-in party right now.", 12, Ui.MUTED, false);
 
-        HBox searchRow = new HBox(10); searchRow.setAlignment(Pos.CENTER_LEFT);
-        TextField capacityField = new TextField(); capacityField.setPromptText("Min guests"); capacityField.setPrefWidth(110);
+        Spinner<Integer> guestsSpin = new Spinner<>(1, ReservationService.MAX_GUESTS, 2);
+        guestsSpin.setPrefWidth(80);
         DatePicker datePicker = new DatePicker(); datePicker.setPromptText("Date (optional)");
-        Spinner<Integer> hourSpin = new Spinner<>(0, 23, 12); hourSpin.setPrefWidth(70);
-        Spinner<Integer> minSpin  = new Spinner<>(0, 59,  0, 15); minSpin.setPrefWidth(70);
-        Button searchBtn = btn("Search");
-        Label searchStatus = new Label(); searchStatus.setStyle("-fx-text-fill: #a8a8b3;");
-        searchRow.getChildren().addAll(
-                lbl("Capacity:", 13, "#e0e0e0", false), capacityField,
-                lbl("Date:", 13, "#e0e0e0", false), datePicker,
-                lbl("H:", 13, "#e0e0e0", false), hourSpin,
-                lbl("M:", 13, "#e0e0e0", false), minSpin,
+        Spinner<Integer> hourSpin = new Spinner<>(0, 23, 19); hourSpin.setPrefWidth(70);
+        Spinner<Integer> minSpin  = new Spinner<>(0, 45, 0, 15); minSpin.setPrefWidth(70);
+        Button searchBtn = Ui.button("Search");
+        Label searchStatus = new Label();
+        HBox searchRow = new HBox(10,
+                Ui.label("Guests:", 13, Ui.TEXT, false), guestsSpin,
+                Ui.label("Date:", 13, Ui.TEXT, false), datePicker,
+                Ui.label("Time:", 13, Ui.TEXT, false), hourSpin, Ui.label(":", 13, Ui.TEXT, false), minSpin,
                 searchBtn, searchStatus);
+        searchRow.setAlignment(Pos.CENTER_LEFT);
 
         TableView<RestaurantTable> tableView = new TableView<>(availableTables);
-        tableView.getColumns().addAll(
-                col("ID",       "tableId",            60),
-                col("Table #",  "tableNumber",        100),
-                col("Capacity", "maxCapacity",        100),
-                col("Location", "locationIdentifier", 200));
-        tableView.setPrefHeight(200);
+        tableView.getColumns().add(Ui.col("Table #",  "tableNumber",        100));
+        tableView.getColumns().add(Ui.col("Capacity", "maxCapacity",        100));
+        tableView.getColumns().add(Ui.col("Location", "locationIdentifier", 220));
+        tableView.getColumns().add(Ui.col("Status now", "status",           120));
+        tableView.setPlaceholder(new Label("Search to see which tables are free."));
+        tableView.setPrefHeight(220);
 
-        Separator sep = new Separator();
-        Label resHeading = lbl("Make Reservation", 15, "#e0e0e0", true);
+        Label walkInStatus = new Label(); walkInStatus.setWrapText(true);
+        Button walkInBtn = Ui.secondaryButton("Seat Walk-in Now");
 
-        HBox resRow1 = new HBox(10); resRow1.setAlignment(Pos.CENTER_LEFT);
+        // Reservation form
         ComboBox<Customer> customerBox = new ComboBox<>(customers);
-        customerBox.setPromptText("Select customer"); customerBox.setPrefWidth(200);
-        TextField peopleField = new TextField("2"); peopleField.setPrefWidth(60);
-        resRow1.getChildren().addAll(lbl("Customer:", 13, "#e0e0e0", false), customerBox,
-                lbl("Guests:", 13, "#e0e0e0", false), peopleField);
+        customerBox.setPromptText("Select customer"); customerBox.setPrefWidth(240);
+        Spinner<Integer> peopleSpin = new Spinner<>(1, ReservationService.MAX_GUESTS, 2);
+        peopleSpin.setPrefWidth(80);
+        DatePicker resDate = new DatePicker(LocalDate.now());
+        Spinner<Integer> resHour = new Spinner<>(0, 23, 19); resHour.setPrefWidth(70);
+        Spinner<Integer> resMin  = new Spinner<>(0, 45, 0, 15); resMin.setPrefWidth(70);
+        TextField notesField = new TextField(); notesField.setPromptText("Notes (optional)"); notesField.setPrefWidth(220);
+        Button reserveBtn = Ui.button("Confirm Reservation");
+        Label reserveStatus = new Label(); reserveStatus.setWrapText(true);
 
-        HBox resRow2 = new HBox(10); resRow2.setAlignment(Pos.CENTER_LEFT);
-        DatePicker resDate = new DatePicker();
-        Spinner<Integer> resHour = new Spinner<>(0, 23, 12); resHour.setPrefWidth(70);
-        Spinner<Integer> resMin  = new Spinner<>(0, 59,  0, 15); resMin.setPrefWidth(70);
-        TextField notesField = new TextField(); notesField.setPromptText("Notes (optional)"); notesField.setPrefWidth(180);
-        Button reserveBtn = btn("Confirm Reservation");
-        Label reserveStatus = new Label(); reserveStatus.setStyle("-fx-text-fill: #4ade80;");
-        resRow2.getChildren().addAll(
-                lbl("Date:", 13, "#e0e0e0", false), resDate,
-                lbl("H:", 13, "#e0e0e0", false), resHour,
-                lbl("M:", 13, "#e0e0e0", false), resMin,
-                notesField, reserveBtn, reserveStatus);
+        GridPane resForm = new GridPane(); resForm.setHgap(10); resForm.setVgap(10);
+        resForm.addRow(0, Ui.label("Customer:", 13, Ui.TEXT, false), customerBox,
+                Ui.label("Guests:", 13, Ui.TEXT, false), peopleSpin);
+        HBox timeBox = new HBox(6, resDate, resHour, Ui.label(":", 13, Ui.TEXT, false), resMin);
+        timeBox.setAlignment(Pos.CENTER_LEFT);
+        resForm.addRow(1, Ui.label("Date & time:", 13, Ui.TEXT, false), timeBox,
+                Ui.label("Notes:", 13, Ui.TEXT, false), notesField);
 
         searchBtn.setOnAction(e -> {
-            int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-            int cap;
-            try {
-                cap = capacityField.getText().isBlank() ? 1 : Integer.parseInt(capacityField.getText().trim());
-            } catch (NumberFormatException ex) { searchStatus.setText("Invalid capacity."); return; }
-            searchStatus.setText("Searching…");
-            if (datePicker.getValue() != null) {
-                LocalDateTime dt = datePicker.getValue().atTime(hourSpin.getValue(), minSpin.getValue());
-                int finalCap = cap;
-                new Thread(() -> {
-                    try {
-                        List<RestaurantTable> list = tableDAO.findAvailableAtTime(branchId, finalCap, dt);
-                        Platform.runLater(() -> {
-                            availableTables.setAll(list);
-                            searchStatus.setText("Found " + list.size() + " table(s) free at that time.");
-                        });
-                    } catch (SQLException ex) {
-                        Platform.runLater(() -> searchStatus.setText("Error: " + ex.getMessage()));
-                    }
-                }).start();
-            } else {
-                int finalCap = cap;
-                new Thread(() -> {
-                    try {
-                        List<RestaurantTable> list = tableDAO.findAvailableTables(branchId, finalCap);
-                        Platform.runLater(() -> {
-                            availableTables.setAll(list);
-                            searchStatus.setText("Found " + list.size() + " free table(s).");
-                        });
-                    } catch (SQLException ex) {
-                        Platform.runLater(() -> searchStatus.setText("Error: " + ex.getMessage()));
-                    }
-                }).start();
-            }
+            int guests = guestsSpin.getValue();
+            LocalDateTime when = datePicker.getValue() == null ? null
+                    : datePicker.getValue().atTime(hourSpin.getValue(), minSpin.getValue());
+            Ui.info(searchStatus, "Searching…");
+            Ui.async(() -> reservationService.findAvailable(branchId, guests, when), list -> {
+                availableTables.setAll(list);
+                Ui.info(searchStatus, list.size() + " table(s) free "
+                        + (when == null ? "right now." : "at " + when.format(Ui.DATE_TIME) + "."));
+                // Carry the search into the booking form
+                peopleSpin.getValueFactory().setValue(guests);
+                if (when != null) {
+                    resDate.setValue(when.toLocalDate());
+                    resHour.getValueFactory().setValue(when.getHour());
+                    resMin.getValueFactory().setValue(when.getMinute());
+                }
+            }, searchStatus);
+        });
+
+        walkInBtn.setOnAction(e -> {
+            RestaurantTable sel = tableView.getSelectionModel().getSelectedItem();
+            if (sel == null) { Ui.err(walkInStatus, "Select a table from the results."); return; }
+            int guests = guestsSpin.getValue();
+            Ui.async(() -> reservationService.seatWalkIn(sel.getTableId(), guests), t -> {
+                Ui.ok(walkInStatus, "Walk-in party of " + guests + " seated at table " + t.getTableNumber()
+                        + ". The waiter can start the order.");
+                availableTables.remove(sel);
+            }, walkInStatus);
         });
 
         reserveBtn.setOnAction(e -> {
             RestaurantTable sel = tableView.getSelectionModel().getSelectedItem();
-            if (sel == null)                  { reserveStatus.setText("Select a table."); return; }
-            if (customerBox.getValue() == null) { reserveStatus.setText("Select a customer."); return; }
-            if (resDate.getValue() == null)     { reserveStatus.setText("Choose a date."); return; }
-            int tableId = sel.getTableId();
-            int custId  = customerBox.getValue().getCustomerId();
-            int guests;
-            try { guests = Integer.parseInt(peopleField.getText().trim()); }
-            catch (NumberFormatException ex) { reserveStatus.setText("Invalid guest count."); return; }
-            LocalDateTime dt    = resDate.getValue().atTime(resHour.getValue(), resMin.getValue());
-            String        notes = notesField.getText().trim();
-            reserveStatus.setText("Saving…");
-            new Thread(() -> {
-                try {
-                    Reservation res = new Reservation();
-                    res.setTableId(tableId);
-                    res.setCustomerId(custId);
-                    res.setReservedByUserId(user.getUserId());
-                    res.setTimeOfReservation(dt);
-                    res.setPeopleCount(guests);
-                    res.setStatus(ReservationStatus.CONFIRMED);
-                    res.setNotes(notes);
-                    reservationDAO.insert(res);
-                    tableDAO.updateStatus(tableId, TableStatus.RESERVED);
-                    Platform.runLater(() -> {
-                        reserveStatus.setText("Reservation #" + res.getReservationId() + " confirmed.");
-                        availableTables.remove(sel);
-                        loadReservations();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> reserveStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            if (sel == null)                    { Ui.err(reserveStatus, "Select a table from the results."); return; }
+            if (customerBox.getValue() == null) { Ui.err(reserveStatus, "Select a customer (register new ones on the Customers tab)."); return; }
+            if (resDate.getValue() == null)     { Ui.err(reserveStatus, "Choose a date."); return; }
+            LocalDateTime when = resDate.getValue().atTime(resHour.getValue(), resMin.getValue());
+            int guests   = peopleSpin.getValue();
+            int custId   = customerBox.getValue().getCustomerId();
+            String notes = notesField.getText();
+            Ui.info(reserveStatus, "Saving…");
+            Ui.async(() -> reservationService.book(sel.getTableId(), custId, user.getUserId(), when, guests, notes), res -> {
+                Ui.ok(reserveStatus, "Reservation #" + res.getReservationId() + " confirmed: " + res.getCustomerName()
+                        + ", " + guests + " guests, table " + res.getTableNumber() + ", "
+                        + res.getTimeOfReservation().format(Ui.DATE_TIME) + ".");
+                notesField.clear();
+                availableTables.remove(sel);
+                loadReservations();
+            }, reserveStatus);
         });
 
-        root.getChildren().addAll(heading, searchRow, tableView, sep, resHeading, resRow1, resRow2);
-        tab.setContent(new ScrollPane(root));
+        HBox walkInRow = new HBox(10, walkInBtn, walkInStatus);
+        walkInRow.setAlignment(Pos.CENTER_LEFT);
+
+        root.getChildren().addAll(heading, explain, searchRow, tableView, walkInRow, new Separator(),
+                Ui.label("Make Reservation", 15, Ui.TEXT, true), resForm, reserveBtn, reserveStatus);
+        tab.setContent(Ui.scroll(root));
         return tab;
     }
 
@@ -248,148 +248,108 @@ public class ReceptionistDashboard {
         Tab tab = new Tab("Reservations");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle(DARK_BG);
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Active Reservations", 18, "#e94560", true);
+        Label heading = Ui.label("Today & Upcoming Reservations", 18, Ui.ACCENT, true);
 
-        HBox searchRow = new HBox(10); searchRow.setAlignment(Pos.CENTER_LEFT);
         TextField searchField = new TextField(); searchField.setPromptText("Customer name or phone"); searchField.setPrefWidth(260);
-        Button searchBtn  = btn("Search");
-        Button showAllBtn = btn("Show All");
-        Label searchStatus = new Label(); searchStatus.setStyle("-fx-text-fill: #a8a8b3;");
-        searchRow.getChildren().addAll(searchField, searchBtn, showAllBtn, searchStatus);
+        Button searchBtn  = Ui.button("Search");
+        Button showAllBtn = Ui.secondaryButton("Show Upcoming");
+        Label searchStatus = new Label();
+        HBox searchRow = new HBox(10, searchField, searchBtn, showAllBtn, searchStatus);
+        searchRow.setAlignment(Pos.CENTER_LEFT);
 
         TableView<Reservation> resView = new TableView<>(reservations);
-        resView.getColumns().addAll(
-                col("ID",     "reservationId",     60),
-                col("Table",  "tableId",           70),
-                col("Guests", "peopleCount",        70),
-                col("Status", "status",            110),
-                col("Time",   "timeOfReservation", 180),
-                col("Notes",  "notes",             200));
-        resView.setPrefHeight(240);
+        resView.getColumns().add(Ui.col("#", "reservationId", 50));
+        resView.getColumns().add(Ui.dateTimeCol("Time", 140, Reservation::getTimeOfReservation, Ui.DATE_TIME));
+        resView.getColumns().add(Ui.col("Customer", "customerName", 170));
+        resView.getColumns().add(Ui.col("Table", "tableNumber", 70));
+        resView.getColumns().add(Ui.col("Guests", "peopleCount", 65));
+        resView.getColumns().add(Ui.col("Status", "status", 105));
+        resView.getColumns().add(Ui.col("Notes", "notes", 230));
+        resView.setPlaceholder(new Label("No reservations today or later."));
+        resView.setPrefHeight(260);
 
-        HBox actionRow = new HBox(10); actionRow.setAlignment(Pos.CENTER_LEFT);
-        Button cancelBtn  = btn("Cancel");
-        Button checkinBtn = btn("Check In");
-        Button refreshBtn = btn("Refresh");
-        Label actionStatus = new Label(); actionStatus.setStyle("-fx-text-fill: #4ade80;");
-        actionRow.getChildren().addAll(cancelBtn, checkinBtn, refreshBtn, actionStatus);
+        Button checkinBtn = Ui.button("Check In");
+        Button cancelBtn  = Ui.dangerButton("Cancel");
+        Button noShowBtn  = Ui.secondaryButton("No-show");
+        Button refreshBtn = Ui.secondaryButton("Refresh");
+        Label actionStatus = new Label(); actionStatus.setWrapText(true);
+        HBox actionRow = new HBox(10, checkinBtn, cancelBtn, noShowBtn, refreshBtn, actionStatus);
+        actionRow.setAlignment(Pos.CENTER_LEFT);
 
-        Separator sep = new Separator();
-        Label editHeading = lbl("Edit Selected Reservation", 14, "#e0e0e0", true);
-        HBox editRow = new HBox(10); editRow.setAlignment(Pos.CENTER_LEFT);
         DatePicker editDate  = new DatePicker();
-        Spinner<Integer> editHour = new Spinner<>(0, 23, 12); editHour.setPrefWidth(70);
+        Spinner<Integer> editHour = new Spinner<>(0, 23, 19); editHour.setPrefWidth(70);
         Spinner<Integer> editMin  = new Spinner<>(0, 59,  0, 15); editMin.setPrefWidth(70);
-        TextField editGuests = new TextField(); editGuests.setPrefWidth(60);
-        TextField editNotes  = new TextField(); editNotes.setPrefWidth(200);
-        Button saveBtn = btn("Save Changes");
-        Label editStatus = new Label(); editStatus.setStyle("-fx-text-fill: #4ade80;");
-        editRow.getChildren().addAll(
-                lbl("Date:", 13, "#e0e0e0", false), editDate,
-                lbl("H:", 13, "#e0e0e0", false), editHour,
-                lbl("M:", 13, "#e0e0e0", false), editMin,
-                lbl("Guests:", 13, "#e0e0e0", false), editGuests,
-                lbl("Notes:", 13, "#e0e0e0", false), editNotes,
-                saveBtn, editStatus);
+        Spinner<Integer> editGuests = new Spinner<>(1, ReservationService.MAX_GUESTS, 2); editGuests.setPrefWidth(80);
+        TextField editNotes  = new TextField(); editNotes.setPrefWidth(220);
+        Button saveBtn = Ui.button("Save Changes");
+        Label editStatus = new Label(); editStatus.setWrapText(true);
+        HBox editRow = new HBox(10,
+                Ui.label("Date:", 13, Ui.TEXT, false), editDate,
+                Ui.label("Time:", 13, Ui.TEXT, false), editHour, editMin,
+                Ui.label("Guests:", 13, Ui.TEXT, false), editGuests,
+                Ui.label("Notes:", 13, Ui.TEXT, false), editNotes, saveBtn);
+        editRow.setAlignment(Pos.CENTER_LEFT);
 
         resView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
             if (n == null) return;
-            if (n.getTimeOfReservation() != null) {
-                editDate.setValue(n.getTimeOfReservation().toLocalDate());
-                editHour.getValueFactory().setValue(n.getTimeOfReservation().getHour());
-                editMin.getValueFactory().setValue(n.getTimeOfReservation().getMinute());
-            }
-            editGuests.setText(String.valueOf(n.getPeopleCount()));
+            editDate.setValue(n.getTimeOfReservation().toLocalDate());
+            editHour.getValueFactory().setValue(n.getTimeOfReservation().getHour());
+            editMin.getValueFactory().setValue(n.getTimeOfReservation().getMinute());
+            editGuests.getValueFactory().setValue(n.getPeopleCount());
             editNotes.setText(n.getNotes() != null ? n.getNotes() : "");
         });
 
         searchBtn.setOnAction(e -> {
             String q = searchField.getText().trim();
-            if (q.isBlank()) { searchStatus.setText("Enter a search term."); return; }
-            int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-            new Thread(() -> {
-                try {
-                    List<Reservation> list = reservationDAO.searchByCustomer(q, branchId);
-                    Platform.runLater(() -> {
-                        reservations.setAll(list);
-                        searchStatus.setText("Found " + list.size() + " result(s).");
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> searchStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            if (q.isBlank()) { Ui.err(searchStatus, "Enter a name or phone number."); return; }
+            Ui.async(() -> reservationDAO.searchByCustomer(q, branchId), list -> {
+                reservations.setAll(list);
+                Ui.info(searchStatus, list.size() + " result(s), including past visits.");
+            }, searchStatus);
         });
+        showAllBtn.setOnAction(e -> { searchStatus.setText(""); loadReservations(); });
 
-        showAllBtn.setOnAction(e -> loadReservations());
-
-        cancelBtn.setOnAction(e -> {
-            Reservation sel = resView.getSelectionModel().getSelectedItem();
-            if (sel == null) { actionStatus.setText("Select a reservation."); return; }
-            int resId   = sel.getReservationId();
-            int tableId = sel.getTableId();
-            new Thread(() -> {
-                try {
-                    reservationDAO.cancel(resId);
-                    tableDAO.updateStatus(tableId, TableStatus.FREE);
-                    Platform.runLater(() -> {
-                        actionStatus.setText("Reservation #" + resId + " cancelled.");
-                        loadReservations();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> actionStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
-        });
-
-        checkinBtn.setOnAction(e -> {
-            Reservation sel = resView.getSelectionModel().getSelectedItem();
-            if (sel == null) { actionStatus.setText("Select a reservation."); return; }
-            int resId   = sel.getReservationId();
-            int tableId = sel.getTableId();
-            new Thread(() -> {
-                try {
-                    reservationDAO.checkIn(resId);
-                    tableDAO.updateStatus(tableId, TableStatus.OCCUPIED);
-                    Platform.runLater(() -> {
-                        actionStatus.setText("Checked in reservation #" + resId + ".");
-                        loadReservations();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> actionStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
-        });
-
+        checkinBtn.setOnAction(e -> act(resView, actionStatus, id -> reservationService.checkIn(id),
+                r -> "Checked in " + r.getCustomerName() + " at table " + r.getTableNumber() + "."));
+        cancelBtn.setOnAction(e -> act(resView, actionStatus, id -> reservationService.cancel(id),
+                r -> "Reservation #" + r.getReservationId() + " cancelled."));
+        noShowBtn.setOnAction(e -> act(resView, actionStatus, id -> reservationService.markNoShow(id),
+                r -> "Reservation #" + r.getReservationId() + " marked as no-show; the table is released."));
         refreshBtn.setOnAction(e -> loadReservations());
 
         saveBtn.setOnAction(e -> {
             Reservation sel = resView.getSelectionModel().getSelectedItem();
-            if (sel == null)             { editStatus.setText("Select a reservation first."); return; }
-            if (editDate.getValue() == null) { editStatus.setText("Choose a date."); return; }
-            int guests;
-            try { guests = Integer.parseInt(editGuests.getText().trim()); }
-            catch (NumberFormatException ex) { editStatus.setText("Invalid guest count."); return; }
-            sel.setTimeOfReservation(editDate.getValue().atTime(editHour.getValue(), editMin.getValue()));
-            sel.setPeopleCount(guests);
-            sel.setNotes(editNotes.getText().trim());
-            new Thread(() -> {
-                try {
-                    reservationDAO.update(sel);
-                    Platform.runLater(() -> {
-                        editStatus.setText("Reservation #" + sel.getReservationId() + " updated.");
-                        loadReservations();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> editStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            if (sel == null)                 { Ui.err(editStatus, "Select a reservation first."); return; }
+            if (editDate.getValue() == null) { Ui.err(editStatus, "Choose a date."); return; }
+            LocalDateTime when = editDate.getValue().atTime(editHour.getValue(), editMin.getValue());
+            int guests = editGuests.getValue();
+            String notes = editNotes.getText();
+            Ui.async(() -> reservationService.update(sel.getReservationId(), when, guests, notes), r -> {
+                Ui.ok(editStatus, "Reservation #" + r.getReservationId() + " updated.");
+                loadReservations();
+            }, editStatus);
         });
 
-        root.getChildren().addAll(heading, searchRow, resView, actionRow, sep, editHeading, editRow);
-        tab.setContent(new ScrollPane(root));
+        root.getChildren().addAll(heading, searchRow, resView, actionRow, new Separator(),
+                Ui.label("Edit Selected Reservation", 14, Ui.TEXT, true), editRow, editStatus);
+        tab.setContent(Ui.scroll(root));
         return tab;
+    }
+
+    /** A reservation action that may be refused by a business rule. */
+    @FunctionalInterface
+    private interface ReservationAction { void run(int reservationId) throws Exception; }
+
+    private void act(TableView<Reservation> view, Label status, ReservationAction action,
+                     java.util.function.Function<Reservation, String> successText) {
+        Reservation sel = view.getSelectionModel().getSelectedItem();
+        if (sel == null) { Ui.err(status, "Select a reservation."); return; }
+        Ui.async(() -> { action.run(sel.getReservationId()); return null; }, v -> {
+            Ui.ok(status, successText.apply(sel));
+            loadReservations();
+        }, status);
     }
 
     // ── Tab 3: Customers ─────────────────────────────────────────────────
@@ -398,60 +358,60 @@ public class ReceptionistDashboard {
         Tab tab = new Tab("Customers");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle(DARK_BG);
+        root.setStyle(Ui.DARK_BG);
 
-        Label heading = lbl("Register New Customer", 18, "#e94560", true);
+        Label heading = Ui.label("Register New Customer", 18, Ui.ACCENT, true);
 
         GridPane form = new GridPane(); form.setHgap(12); form.setVgap(10);
         TextField nameField  = new TextField(); nameField.setPromptText("Full name");
-        TextField emailField = new TextField(); emailField.setPromptText("Email");
-        TextField phoneField = new TextField(); phoneField.setPromptText("Phone");
-        addRow(form, 0, "Full Name:", nameField);
-        addRow(form, 1, "Email:",     emailField);
-        addRow(form, 2, "Phone:",     phoneField);
+        TextField phoneField = new TextField(); phoneField.setPromptText("Phone, e.g. +998 90 000 11 22");
+        TextField emailField = new TextField(); emailField.setPromptText("Email (optional)");
+        form.addRow(0, Ui.label("Full Name:", 13, Ui.TEXT, false), nameField);
+        form.addRow(1, Ui.label("Phone:",     13, Ui.TEXT, false), phoneField);
+        form.addRow(2, Ui.label("Email:",     13, Ui.TEXT, false), emailField);
 
-        Label status = new Label(); status.setStyle("-fx-text-fill: #4ade80;");
-        Button registerBtn = btn("Register Customer");
+        Label status = new Label(); status.setWrapText(true);
+        Button registerBtn = Ui.button("Register Customer");
         registerBtn.setOnAction(e -> {
-            if (nameField.getText().isBlank() || phoneField.getText().isBlank()) {
-                status.setStyle("-fx-text-fill: #e94560;");
-                status.setText("Name and phone are required.");
-                return;
-            }
             String name  = nameField.getText().trim();
-            String email = emailField.getText().trim();
             String phone = phoneField.getText().trim();
-            new Thread(() -> {
-                try {
-                    Customer c = new Customer();
-                    c.setFullName(name); c.setEmail(email); c.setPhone(phone);
-                    customerDAO.insert(c);
-                    Platform.runLater(() -> {
-                        status.setStyle("-fx-text-fill: #4ade80;");
-                        status.setText("Registered: " + name + " (ID " + c.getCustomerId() + ")");
-                        nameField.clear(); emailField.clear(); phoneField.clear();
-                        loadCustomers();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> {
-                        status.setStyle("-fx-text-fill: #e94560;");
-                        status.setText("Error: " + ex.getMessage());
-                    });
-                }
-            }).start();
+            String email = emailField.getText().trim();
+            if (name.isEmpty() || phone.isEmpty()) { Ui.err(status, "Name and phone are required."); return; }
+            if (!email.isEmpty() && InputRules.checkEmail(email) != null) { Ui.err(status, InputRules.checkEmail(email)); return; }
+            Ui.async(() -> {
+                if (customerDAO.existsByPhone(phone)) return null;
+                Customer c = new Customer();
+                c.setFullName(name); c.setPhone(phone); c.setEmail(email.isEmpty() ? null : email);
+                customerDAO.insert(c);
+                return c;
+            }, c -> {
+                if (c == null) { Ui.err(status, "A customer with phone " + phone + " is already registered."); return; }
+                Ui.ok(status, "Registered " + c.getFullName() + " (customer #" + c.getCustomerId() + ").");
+                nameField.clear(); emailField.clear(); phoneField.clear();
+                loadCustomers();
+            }, status);
         });
 
-        Separator sep = new Separator();
-        Label listHeading = lbl("All Customers", 14, "#e0e0e0", true);
-        TableView<Customer> custView = new TableView<>(customers);
-        custView.getColumns().addAll(
-                col("ID",    "customerId", 60),
-                col("Name",  "fullName",   200),
-                col("Phone", "phone",      130),
-                col("Email", "email",      200));
-        custView.setPrefHeight(220);
+        TextField filter = new TextField(); filter.setPromptText("Search name, phone or email"); filter.setPrefWidth(260);
+        Button findBtn = Ui.secondaryButton("Search");
+        findBtn.setOnAction(e -> {
+            String q = filter.getText().trim();
+            if (q.isEmpty()) { loadCustomers(); return; }
+            Ui.async(() -> customerDAO.search(q), customers::setAll, status);
+        });
 
-        root.getChildren().addAll(heading, form, registerBtn, status, sep, listHeading, custView);
+        TableView<Customer> custView = new TableView<>(customers);
+        custView.getColumns().add(Ui.col("ID",    "customerId", 60));
+        custView.getColumns().add(Ui.col("Name",  "fullName",   200));
+        custView.getColumns().add(Ui.col("Phone", "phone",      170));
+        custView.getColumns().add(Ui.col("Email", "email",      220));
+        custView.getColumns().add(Ui.col("Last visit", "lastVisited", 110));
+        custView.setPrefHeight(240);
+        VBox.setVgrow(custView, Priority.ALWAYS);
+
+        HBox filterRow = new HBox(10, filter, findBtn);
+        root.getChildren().addAll(heading, form, registerBtn, status, new Separator(),
+                Ui.label("All Customers", 14, Ui.TEXT, true), filterRow, custView);
         tab.setContent(root);
         return tab;
     }
@@ -462,12 +422,14 @@ public class ReceptionistDashboard {
         Tab tab = new Tab("Notifications");
         VBox root = new VBox(14);
         root.setPadding(new Insets(18));
-        root.setStyle(DARK_BG);
-        root.getChildren().addAll(
-                lbl("Reservation Alerts (background daemon)", 18, "#e94560", true),
-                lbl("Alerts appear 30 min before reservation time.", 12, "#a8a8b3", false),
-                notifList);
+        root.setStyle(Ui.DARK_BG);
+        ListView<String> notifList = new ListView<>(alerts);
+        notifList.setPlaceholder(new Label("No alerts today."));
         VBox.setVgrow(notifList, Priority.ALWAYS);
+        root.getChildren().addAll(
+                Ui.label("Reservation Alerts (background daemon)", 18, Ui.ACCENT, true),
+                Ui.label("Reminders appear 30 minutes before each booking; cancellations are listed too.", 12, Ui.MUTED, false),
+                notifList);
         tab.setContent(root);
         return tab;
     }
@@ -475,52 +437,28 @@ public class ReceptionistDashboard {
     // ── Async loaders ─────────────────────────────────────────────────────
 
     private void loadReservations() {
-        int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-        new Thread(() -> {
-            try {
-                List<Reservation> list = reservationDAO.findByBranch(branchId);
-                Platform.runLater(() -> reservations.setAll(list));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("loadReservations: " + e.getMessage()));
-            }
-        }).start();
+        Ui.async(() -> reservationDAO.findByBranch(branchId), reservations::setAll,
+                e -> System.err.println("loadReservations: " + Ui.messageOf(e)));
     }
 
     private void loadCustomers() {
-        new Thread(() -> {
-            try {
-                List<Customer> list = customerDAO.findAll();
-                Platform.runLater(() -> customers.setAll(list));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("loadCustomers: " + e.getMessage()));
+        Ui.async(customerDAO::findAll, customers::setAll,
+                e -> System.err.println("loadCustomers: " + Ui.messageOf(e)));
+    }
+
+    /** Alerts created earlier today (e.g. before this receptionist signed in). */
+    private void loadTodaysAlerts() {
+        Ui.async(() -> notificationDAO.findSince(LocalDate.now().atStartOfDay()), list -> {
+            List<String> lines = new ArrayList<>();
+            for (Notification n : list) {
+                String at = n.getCreatedAt() != null ? n.getCreatedAt().format(Ui.TIME) : "--:--";
+                lines.add(at + "  " + n.getContent());
             }
-        }).start();
+            alerts.addAll(lines);
+        }, e -> System.err.println("loadTodaysAlerts: " + Ui.messageOf(e)));
     }
 
-    @SuppressWarnings("unchecked")
-    private <S, T> TableColumn<S, T> col(String title, String prop, double w) {
-        TableColumn<S, T> c = new TableColumn<>(title);
-        c.setCellValueFactory(new PropertyValueFactory<>(prop));
-        c.setPrefWidth(w);
-        return c;
-    }
-
-    private Label lbl(String text, int size, String color, boolean bold) {
-        Label l = new Label(text);
-        l.setFont(bold ? Font.font("System", FontWeight.BOLD, size) : Font.font("System", size));
-        l.setStyle("-fx-text-fill: " + color + ";");
-        return l;
-    }
-
-    private Button btn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: #e94560; -fx-text-fill: white; "
-                + "-fx-font-weight: bold; -fx-cursor: hand;");
-        return b;
-    }
-
-    private void addRow(GridPane grid, int row, String labelText, javafx.scene.Node field) {
-        Label l = new Label(labelText); l.setStyle("-fx-text-fill: #e0e0e0;");
-        grid.add(l, 0, row); grid.add(field, 1, row);
+    private static String timeNow() {
+        return LocalTime.now().format(Ui.TIME);
     }
 }

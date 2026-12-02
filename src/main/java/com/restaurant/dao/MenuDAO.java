@@ -67,7 +67,8 @@ public class MenuDAO {
 
     public List<MenuSection> findSectionsByMenu(int menuId) throws SQLException {
         List<MenuSection> list = new ArrayList<>();
-        String sql = "SELECT * FROM menu_section WHERE menu_id = ? ORDER BY title";
+        // Creation order keeps the menu's natural flow (Starters → Mains → Desserts → Drinks)
+        String sql = "SELECT * FROM menu_section WHERE menu_id = ? ORDER BY section_id";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, menuId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -142,7 +143,7 @@ public class MenuDAO {
                 JOIN menu_section ms ON mi.section_id = ms.section_id
                 JOIN menu m ON ms.menu_id = m.menu_id
                 WHERE m.branch_id = ? AND mi.is_available = TRUE
-                ORDER BY ms.title, mi.title
+                ORDER BY ms.section_id, mi.title
                 """;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, branchId);
@@ -194,6 +195,32 @@ public class MenuDAO {
             ps.setBoolean(4, item.isAvailable());
             ps.setInt(5, item.getItemId());
             ps.executeUpdate();
+        }
+    }
+
+    /** True if the item appears on any order — such items are kept for the bill history. */
+    public boolean isItemUsed(int itemId) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM meal_item WHERE menu_item_id = ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, itemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
+    }
+
+    /** True if any item in the section appears on an order. */
+    public boolean isSectionUsed(int sectionId) throws SQLException {
+        String sql = """
+                SELECT COUNT(*) FROM meal_item mi
+                JOIN menu_item m ON mi.menu_item_id = m.item_id
+                WHERE m.section_id = ?
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, sectionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
         }
     }
 

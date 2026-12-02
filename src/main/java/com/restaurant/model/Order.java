@@ -21,6 +21,7 @@ public class Order {
     private Integer waiterId;
     private OrderStatus status;
     private LocalDateTime createdAt;
+    private transient String tableNumber;   // display only — filled by the DAO via JOIN
     private final List<Meal> meals = new ArrayList<>();
 
     public Order() { this.status = OrderStatus.RECEIVED; }
@@ -48,6 +49,9 @@ public class Order {
     public LocalDateTime getCreatedAt()             { return createdAt; }
     public void setCreatedAt(LocalDateTime ts)      { this.createdAt = ts; }
 
+    public String getTableNumber()                  { return tableNumber; }
+    public void setTableNumber(String tableNumber)  { this.tableNumber = tableNumber; }
+
     public List<Meal> getMeals()                    { return Collections.unmodifiableList(meals); }
     public void addMeal(Meal meal)                  { meals.add(meal); }
     public void removeMeal(Meal meal)               { meals.remove(meal); }
@@ -65,8 +69,13 @@ public class Order {
                 .sum();
     }
 
+    /** Number of individual dishes/drinks across all seats. */
+    public int countItems() {
+        return meals.stream().flatMap(m -> m.getItems().stream()).mapToInt(MealItem::getQuantity).sum();
+    }
+
     @Override
     public String toString() {
-        return "Order #" + orderId + " [" + status + "]";
+        return "Order #" + orderId + (tableNumber != null ? " · Table " + tableNumber : "") + " [" + status + "]";
     }
 }

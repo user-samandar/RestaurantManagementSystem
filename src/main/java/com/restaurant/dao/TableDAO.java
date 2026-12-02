@@ -17,11 +17,17 @@ import java.util.List;
  */
 public class TableDAO {
 
+    /** Natural order: T-2 before T-10. */
+    private static final String NATURAL_ORDER = " ORDER BY LENGTH(table_number), table_number";
+
+    /** How long a party normally keeps a table — reservations closer than this clash. */
+    public static final int SEATING_HOURS = 2;
+
     // ══════════════════════ TABLE ════════════════════════════
 
     public List<RestaurantTable> findByBranch(int branchId) throws SQLException {
         List<RestaurantTable> list = new ArrayList<>();
-        String sql = "SELECT * FROM restaurant_table WHERE branch_id = ? ORDER BY table_number";
+        String sql = "SELECT * FROM restaurant_table WHERE branch_id = ?" + NATURAL_ORDER;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, branchId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -42,7 +48,7 @@ public class TableDAO {
     /** Returns only FREE tables for a branch (for walk-in availability). */
     public List<RestaurantTable> findFreeTables(int branchId) throws SQLException {
         List<RestaurantTable> list = new ArrayList<>();
-        String sql = "SELECT * FROM restaurant_table WHERE branch_id = ? AND status = 'FREE' ORDER BY table_number";
+        String sql = "SELECT * FROM restaurant_table WHERE branch_id = ? AND status = 'FREE'" + NATURAL_ORDER;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, branchId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -52,22 +58,13 @@ public class TableDAO {
         return list;
     }
 
-    /** Finds free tables that can seat at least {@code minCapacity} guests. */
+    /**
+     * Walk-in availability: tables that are FREE right now, seat at least
+     * {@code minCapacity} guests and have no reservation in the next
+     * {@value #SEATING_HOURS} hours.
+     */
     public List<RestaurantTable> findAvailableTables(int branchId, int minCapacity) throws SQLException {
-        List<RestaurantTable> list = new ArrayList<>();
-        String sql = """
-                SELECT * FROM restaurant_table
-                WHERE branch_id = ? AND status = 'FREE' AND max_capacity >= ?
-                ORDER BY max_capacity ASC
-                """;
-        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
-            ps.setInt(1, branchId);
-            ps.setInt(2, minCapacity);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) list.add(mapTable(rs));
-            }
-        }
-        return list;
+        return findAvailableAtTime(branchId, minCapacity, LocalDateTime.now());
     }
 
     public RestaurantTable findById(int tableId) throws SQLException {
@@ -116,6 +113,29 @@ public class TableDAO {
         return -1;
     }
 
+    /**
+     * Locks the table row until the current transaction ends. Bookings and
+     * orders for the same table then run one after another, never in parallel.
+     */
+    public void lock(int tableId) throws SQLException {
+        String sql = "SELECT table_id FROM restaurant_table WHERE table_id = ? FOR UPDATE";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, tableId);
+            try (ResultSet rs = ps.executeQuery()) { rs.next(); }
+        }
+    }
+
+    /** All tables currently held for a reservation (any branch). */
+    public List<RestaurantTable> findReserved() throws SQLException {
+        List<RestaurantTable> list = new ArrayList<>();
+        String sql = "SELECT * FROM restaurant_table WHERE status = 'RESERVED'";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) list.add(mapTable(rs));
+        }
+        return list;
+    }
+
     public void updateStatus(int tableId, TableStatus status) throws SQLException {
         String sql = "UPDATE restaurant_table SET status = ? WHERE table_id = ?";
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
@@ -126,28 +146,36 @@ public class TableDAO {
     }
 
     /**
-     * Returns tables with enough capacity that have no conflicting CONFIRMED/CHECKED_IN
-     * reservations within ±2 hours of the requested time.
+     * Returns tables with enough capacity that have no CONFIRMED/CHECKED_IN
+     * reservation less than {@value #SEATING_HOURS} hours before or after the
+     * requested time. Back-to-back bookings exactly two hours apart are allowed.
+     *
+     * <p>If the requested time is within the next {@value #SEATING_HOURS} hours,
+     * the table must also be FREE right now (guests sitting there would still
+     * be eating). Future bookings ignore the current status.</p>
      */
     public List<RestaurantTable> findAvailableAtTime(int branchId, int minCapacity, LocalDateTime requestedTime) throws SQLException {
         List<RestaurantTable> list = new ArrayList<>();
-        LocalDateTime from = requestedTime.minusHours(2);
-        LocalDateTime to   = requestedTime.plusHours(2);
+        LocalDateTime from = requestedTime.minusHours(SEATING_HOURS);
+        LocalDateTime to   = requestedTime.plusHours(SEATING_HOURS);
+        boolean soon = requestedTime.isBefore(LocalDateTime.now().plusHours(SEATING_HOURS));
         String sql = """
                 SELECT t.* FROM restaurant_table t
                 WHERE t.branch_id = ? AND t.max_capacity >= ?
+                  AND (? = FALSE OR t.status = 'FREE')
                   AND t.table_id NOT IN (
                       SELECT r.table_id FROM reservation r
                       WHERE r.status IN ('CONFIRMED','CHECKED_IN')
-                        AND r.time_of_reservation BETWEEN ? AND ?
+                        AND r.time_of_reservation > ? AND r.time_of_reservation < ?
                   )
-                ORDER BY t.max_capacity ASC
+                ORDER BY t.max_capacity ASC, LENGTH(t.table_number), t.table_number
                 """;
         try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
             ps.setInt(1, branchId);
             ps.setInt(2, minCapacity);
-            ps.setTimestamp(3, Timestamp.valueOf(from));
-            ps.setTimestamp(4, Timestamp.valueOf(to));
+            ps.setBoolean(3, soon);
+            ps.setTimestamp(4, Timestamp.valueOf(from));
+            ps.setTimestamp(5, Timestamp.valueOf(to));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     RestaurantTable t = mapTable(rs);
@@ -157,6 +185,29 @@ public class TableDAO {
             }
         }
         return list;
+    }
+
+    /** Counts reservations ever made for a table (used to protect history on delete). */
+    public int countReservations(int tableId) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM reservation WHERE table_id = ?";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, tableId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        }
+    }
+
+    /** True if the branch already has a table with this number. */
+    public boolean existsNumber(int branchId, String tableNumber) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM restaurant_table WHERE branch_id = ? AND LOWER(table_number) = LOWER(?)";
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, branchId);
+            ps.setString(2, tableNumber);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
     }
 
     /** Deletes a table and all its seats. */

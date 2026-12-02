@@ -5,8 +5,8 @@ import com.restaurant.model.Meal;
 import com.restaurant.model.MealItem;
 import com.restaurant.model.Order;
 import com.restaurant.model.User;
-import com.restaurant.model.enums.OrderStatus;
-import javafx.application.Platform;
+import com.restaurant.service.OrderService;
+import javafx.animation.Timeline;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
@@ -17,32 +17,44 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
-import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
-import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
-import javafx.scene.text.Font;
-import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
 
-import java.sql.SQLException;
+import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * Chef Dashboard — the kitchen queue.
+ *
+ * <p>Shows RECEIVED and PREPARING orders for the chef's branch, oldest first,
+ * and refreshes every 10 seconds. Selecting an order lists what each seat
+ * ordered. <b>Start Preparing</b> moves RECEIVED → PREPARING; <b>Mark
+ * Ready</b> moves the order to COMPLETE, which puts it in the waiter's
+ * "Ready to serve" list.</p>
+ */
 public class ChefDashboard {
 
-    private final User     user;
-    private final OrderDAO orderDAO = new OrderDAO();
+    private final User         user;
+    private final int          branchId;
+    private final OrderDAO     orderDAO     = new OrderDAO();
+    private final OrderService orderService = new OrderService();
 
     private final ObservableList<Order>  activeOrders = FXCollections.observableArrayList();
     private final ObservableList<String> orderDetail  = FXCollections.observableArrayList();
 
     private final Stage stage = new Stage();
+    private Timeline refresher;
 
-    private ChefDashboard(User user) { this.user = user; }
+    private ChefDashboard(User user) {
+        this.user = user;
+        this.branchId = user.getBranchId() != null ? user.getBranchId() : 1;
+    }
 
     public static void open(User user) { new ChefDashboard(user).show(); }
 
@@ -53,17 +65,17 @@ public class ChefDashboard {
 
         TabPane tabs = new TabPane();
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
-        tabs.setStyle("-fx-background-color: #1a1a2e;");
+        tabs.setStyle(Ui.DARK_BG);
         tabs.getTabs().add(buildKitchenTab());
 
         BorderPane root = new BorderPane();
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
         root.setTop(buildTopBar());
         root.setCenter(tabs);
 
-        stage.setScene(new Scene(root, 960, 680));
+        stage.setScene(new Scene(root, 980, 680));
+        stage.setOnHidden(e -> { if (refresher != null) refresher.stop(); });
         stage.show();
-        loadActiveOrders();
     }
 
     // ── Top bar ──────────────────────────────────────────────────────────
@@ -72,11 +84,10 @@ public class ChefDashboard {
         HBox bar = new HBox(12);
         bar.setPadding(new Insets(10, 18, 10, 18));
         bar.setAlignment(Pos.CENTER_LEFT);
-        bar.setStyle("-fx-background-color: #16213e;");
-        Label userLbl = new Label("Chef: " + user.getUsername());
-        userLbl.setStyle("-fx-text-fill: #a8a8b3; -fx-font-size: 13;");
+        bar.setStyle(Ui.CARD_BG);
+        Label userLbl = Ui.label("Chef: " + user.getDisplayName(), 13, Ui.MUTED, false);
         HBox spacer = new HBox(); HBox.setHgrow(spacer, Priority.ALWAYS);
-        Button logoutBtn = btn("Logout");
+        Button logoutBtn = Ui.button("Logout");
         logoutBtn.setOnAction(e -> { stage.close(); com.restaurant.Main.showLogin(); });
         bar.getChildren().addAll(userLbl, spacer, logoutBtn);
         return bar;
@@ -88,160 +99,123 @@ public class ChefDashboard {
         Tab tab = new Tab("Kitchen Queue");
         HBox root = new HBox(16);
         root.setPadding(new Insets(18));
-        root.setStyle("-fx-background-color: #1a1a2e;");
+        root.setStyle(Ui.DARK_BG);
 
         // ── Left: order list ──────────────────────────────────────────────
         VBox leftPane = new VBox(12);
-        leftPane.setPrefWidth(440);
-        VBox.setVgrow(leftPane, Priority.ALWAYS);
+        leftPane.setPrefWidth(470);
 
-        Label heading = lbl("Active Orders", 18, "#e94560", true);
+        Label heading = Ui.label("Active Orders", 18, Ui.ACCENT, true);
+        Label hint = Ui.label("Oldest first · refreshes every 10 s", 12, Ui.MUTED, false);
 
         TableView<Order> orderView = new TableView<>(activeOrders);
-        orderView.getColumns().addAll(
-                col("Order #", "orderId",   80),
-                col("Table",   "tableId",   80),
-                col("Status",  "status",   130),
-                col("Placed",  "createdAt",180));
-        orderView.setPrefHeight(380);
+        orderView.getColumns().add(Ui.col("Order #", "orderId", 75));
+        orderView.getColumns().add(Ui.col("Table", "tableNumber", 80));
+        orderView.getColumns().add(Ui.col("Status", "status", 110));
+        orderView.getColumns().add(Ui.computed("Items", 60, Order::countItems));
+        orderView.getColumns().add(Ui.computed("Waiting", 100, (Order o) -> minutesSince(o.getCreatedAt())));
+        orderView.setPlaceholder(new Label("No orders in the queue."));
         VBox.setVgrow(orderView, Priority.ALWAYS);
 
-        Label actionStatus = new Label(); actionStatus.setStyle("-fx-text-fill: #4ade80;");
-        Button preparingBtn = btn("Mark Preparing");
-        Button completeBtn  = btn("Mark Complete");
-        Button refreshBtn   = btn("Refresh");
+        Label actionStatus = new Label(); actionStatus.setWrapText(true);
+        Button preparingBtn = Ui.button("Start Preparing");
+        Button completeBtn  = Ui.button("Mark Ready");
+        Button refreshBtn   = Ui.secondaryButton("Refresh");
 
         HBox actionRow = new HBox(8, preparingBtn, completeBtn, refreshBtn);
         actionRow.setAlignment(Pos.CENTER_LEFT);
 
-        leftPane.getChildren().addAll(heading, orderView, actionRow, actionStatus);
+        leftPane.getChildren().addAll(heading, hint, orderView, actionRow, actionStatus);
 
         // ── Right: order details ──────────────────────────────────────────
         VBox rightPane = new VBox(12);
-        rightPane.setPrefWidth(440);
-        VBox.setVgrow(rightPane, Priority.ALWAYS);
+        HBox.setHgrow(rightPane, Priority.ALWAYS);
 
-        Label detailHeading = lbl("Order Details", 16, "#e94560", true);
+        Label detailHeading = Ui.label("Order Details", 16, Ui.ACCENT, true);
         ListView<String> detailView = new ListView<>(orderDetail);
         detailView.setStyle("-fx-background-color: #16213e; "
                 + "-fx-control-inner-background: #16213e; -fx-text-fill: #e0e0e0;");
+        detailView.setPlaceholder(Ui.placeholder("Select an order to see what each seat ordered."));
         VBox.setVgrow(detailView, Priority.ALWAYS);
         rightPane.getChildren().addAll(detailHeading, detailView);
 
         // ── Wire events ───────────────────────────────────────────────────
 
-        orderView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> {
-            orderDetail.clear();
-            if (n == null) return;
-            int orderId = n.getOrderId();
-            new Thread(() -> {
-                try {
-                    Order refreshed = orderDAO.findById(orderId);
-                    List<String> lines = new ArrayList<>();
-                    if (refreshed != null) {
-                        lines.add("Order #" + refreshed.getOrderId()
-                                + "  [" + refreshed.getStatus() + "]");
-                        lines.add("Table ID: " + refreshed.getTableId());
-                        lines.add("─────────────────────");
-                        for (Meal meal : refreshed.getMeals()) {
-                            lines.add("  Seat " + meal.getSeatId() + ":");
-                            for (MealItem item : meal.getItems()) {
-                                lines.add("    " + item.getQuantity()
-                                        + "×  " + item.getMenuItemTitle());
-                            }
-                        }
-                    }
-                    Platform.runLater(() -> orderDetail.setAll(lines));
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> {
-                        orderDetail.clear();
-                        orderDetail.add("Error: " + ex.getMessage());
-                    });
-                }
-            }).start();
-        });
+        orderView.getSelectionModel().selectedItemProperty().addListener((obs, o, n) -> showDetail(n));
 
         preparingBtn.setOnAction(e -> {
             Order sel = orderView.getSelectionModel().getSelectedItem();
-            if (sel == null) { actionStatus.setText("Select an order."); return; }
-            if (sel.getStatus() != OrderStatus.RECEIVED) {
-                actionStatus.setText("Order must be in RECEIVED state."); return;
-            }
+            if (sel == null) { Ui.err(actionStatus, "Select an order."); return; }
             int orderId = sel.getOrderId();
-            new Thread(() -> {
-                try {
-                    orderDAO.updateStatus(orderId, OrderStatus.PREPARING);
-                    Platform.runLater(() -> {
-                        actionStatus.setText("Order #" + orderId + " → PREPARING");
-                        loadActiveOrders();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> actionStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            Ui.async(() -> { orderService.markPreparing(orderId); return null; }, v -> {
+                Ui.ok(actionStatus, "Order #" + orderId + " → PREPARING");
+                loadActiveOrders(orderView);
+            }, actionStatus);
         });
 
         completeBtn.setOnAction(e -> {
             Order sel = orderView.getSelectionModel().getSelectedItem();
-            if (sel == null) { actionStatus.setText("Select an order."); return; }
-            if (sel.getStatus() != OrderStatus.PREPARING) {
-                actionStatus.setText("Order must be in PREPARING state."); return;
-            }
+            if (sel == null) { Ui.err(actionStatus, "Select an order."); return; }
             int orderId = sel.getOrderId();
-            new Thread(() -> {
-                try {
-                    orderDAO.updateStatus(orderId, OrderStatus.COMPLETE);
-                    Platform.runLater(() -> {
-                        actionStatus.setText("Order #" + orderId + " → COMPLETE");
-                        orderDetail.clear();
-                        loadActiveOrders();
-                    });
-                } catch (SQLException ex) {
-                    Platform.runLater(() -> actionStatus.setText("Error: " + ex.getMessage()));
-                }
-            }).start();
+            Ui.async(() -> { orderService.markComplete(orderId); return null; }, v -> {
+                Ui.ok(actionStatus, "Order #" + orderId + " is ready — the waiter has been notified.");
+                orderDetail.clear();
+                loadActiveOrders(orderView);
+            }, actionStatus);
         });
 
-        refreshBtn.setOnAction(e -> loadActiveOrders());
+        refreshBtn.setOnAction(e -> loadActiveOrders(orderView));
 
         root.getChildren().addAll(leftPane, rightPane);
         tab.setContent(root);
+
+        loadActiveOrders(orderView);
+        refresher = Ui.every(10, () -> loadActiveOrders(orderView));
         return tab;
+    }
+
+    /** Lists each seat's dishes (the order list already holds them — no extra query). */
+    private void showDetail(Order order) {
+        if (order == null) { orderDetail.clear(); return; }
+        List<String> lines = new ArrayList<>();
+        lines.add("Order #" + order.getOrderId() + " · Table " + order.getTableNumber()
+                + "  [" + order.getStatus() + "]");
+        if (order.getCreatedAt() != null) {
+            lines.add("Placed " + order.getCreatedAt().format(Ui.TIME) + " (" + minutesSince(order.getCreatedAt()) + " ago)");
+        }
+        lines.add("─────────────────────");
+        for (Meal meal : order.getMeals()) {
+            if (meal.getItems().isEmpty()) continue;
+            lines.add("Seat " + meal.getSeatNumber() + ":");
+            for (MealItem item : meal.getItems()) {
+                lines.add("    " + item.getQuantity() + " ×  " + item.getMenuItemTitle());
+            }
+        }
+        if (order.countItems() == 0) lines.add("(No items yet — the waiter is still taking the order.)");
+        orderDetail.setAll(lines);
     }
 
     // ── Async loaders ─────────────────────────────────────────────────────
 
-    private void loadActiveOrders() {
-        int branchId = user.getBranchId() != null ? user.getBranchId() : 1;
-        new Thread(() -> {
-            try {
-                List<Order> list = orderDAO.findActiveByBranch(branchId);
-                Platform.runLater(() -> activeOrders.setAll(list));
-            } catch (SQLException e) {
-                Platform.runLater(() -> System.err.println("loadActiveOrders: " + e.getMessage()));
+    /** Reloads the queue and keeps the current selection if that order is still there. */
+    private void loadActiveOrders(TableView<Order> view) {
+        Order selected = view.getSelectionModel().getSelectedItem();
+        int keepId = selected != null ? selected.getOrderId() : -1;
+        Ui.async(() -> orderDAO.findActiveByBranch(branchId), list -> {
+            activeOrders.setAll(list);
+            for (Order o : list) {
+                if (o.getOrderId() == keepId) {
+                    view.getSelectionModel().select(o);
+                    showDetail(o);
+                    break;
+                }
             }
-        }).start();
+        }, e -> System.err.println("loadActiveOrders: " + Ui.messageOf(e)));
     }
 
-    @SuppressWarnings("unchecked")
-    private <S, T> TableColumn<S, T> col(String title, String prop, double w) {
-        TableColumn<S, T> c = new TableColumn<>(title);
-        c.setCellValueFactory(new PropertyValueFactory<>(prop));
-        c.setPrefWidth(w);
-        return c;
-    }
-
-    private Label lbl(String text, int size, String color, boolean bold) {
-        Label l = new Label(text);
-        l.setFont(bold ? Font.font("System", FontWeight.BOLD, size) : Font.font("System", size));
-        l.setStyle("-fx-text-fill: " + color + ";");
-        return l;
-    }
-
-    private Button btn(String text) {
-        Button b = new Button(text);
-        b.setStyle("-fx-background-color: #e94560; -fx-text-fill: white; "
-                + "-fx-font-weight: bold; -fx-cursor: hand;");
-        return b;
+    private static String minutesSince(LocalDateTime t) {
+        if (t == null) return "";
+        long m = Math.max(0, Duration.between(t, LocalDateTime.now()).toMinutes());
+        return m < 60 ? m + " min" : (m / 60) + " h " + (m % 60) + " min";
     }
 }

@@ -95,6 +95,24 @@ public class BranchDAO {
         }
     }
 
+    /**
+     * True if the branch still has tables or staff. Deleting it would cascade
+     * to its tables, orders and bills, so such branches are deactivated instead.
+     */
+    public boolean hasDependents(int branchId) throws SQLException {
+        String sql = """
+                SELECT (SELECT COUNT(*) FROM restaurant_table WHERE branch_id = ?)
+                     + (SELECT COUNT(*) FROM users WHERE branch_id = ?)
+                """;
+        try (PreparedStatement ps = DatabaseUtil.getConnection().prepareStatement(sql)) {
+            ps.setInt(1, branchId);
+            ps.setInt(2, branchId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
+    }
+
     /** Hard-deletes a branch. Use {@link #setActive} for a soft delete instead. */
     public void delete(int branchId) throws SQLException {
         String sql = "DELETE FROM branch WHERE branch_id = ?";
